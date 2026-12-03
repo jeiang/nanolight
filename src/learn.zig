@@ -57,7 +57,8 @@ pub const Learning = struct {
         count: u16,
         now: i64,
     ) void {
-        if (count > 0 and !l.recent.contains(path)) l.keep(gpa, path, at(@floatFromInt(count), now));
+        if (count > 0 and !l.recent.contains(path))
+            l.keep(gpa, path, at(@floatFromInt(count), now));
     }
 
     pub fn opened(l: *Learning, gpa: std.mem.Allocator, path: []const u8, now: i64) void {
