@@ -288,6 +288,8 @@ test "taken answers continue without leaking queries or changing on a refill" {
     // A negative number with its own math is not subtraction from the last answer.
     retype(t, "-2 * 2");
     try expect.expectEqualStrings("-4", s.res.copy);
+    retype(t, "55");
+    try expect.expect(s.res.first().?.kind != .calc);
 }
 
 test "a long paste is cut to the longest query, on a character boundary, a whole path is not" {

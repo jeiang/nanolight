@@ -26,6 +26,7 @@ const assert = std.debug.assert;
 pub fn rebuild(s: *Nanolight) void {
     if (!s.query.changed()) return;
     const hash = s.query.hash();
+    if (hash != s.carried) s.carried = 0;
     if (hash != s.base_for) {
         s.base = s.last;
         s.base_for = hash;

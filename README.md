@@ -54,7 +54,7 @@ Off until `[sync]` in `config.toml` names a server you run (`nanolight-server`, 
 - the key that opens Nanolight,
 - whether Google suggestions are on,
 - the quicklinks (the panel shows what the config or sync last set; the later change wins),
-- how often you open each app, so an empty panel suggests the same apps everywhere.
+- lifetime launch counts for apps and scripts. Recent-use weights and query choices stay local, so suggestions can differ between computers.
 
 Two computers merge rather than overwrite: the key, the suggestions setting and the quicklinks follow whichever computer changed them last, and each app keeps its higher count. A computer's first sync with a server keeps what the server already holds. Nothing else is sent: no queries, no history, no files. Settings and the menu bar icon's menu show `Sync: <host>, last synced <time>`, `Sync: error <reason>` or `Sync: off (set [sync] in config.toml)`. Nanolight syncs at launch, when the panel opens and the last sync is over five minutes old, and two seconds after a change.
 
