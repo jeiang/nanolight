@@ -182,6 +182,11 @@ const Parsed = struct {
 /// amount is any math (`calc.lead`): "3 * 10 km", "(2 + 3) km", "1,500 m".
 /// Whether the names mean anything, and the operators, is for `answer`.
 fn parse(query: []const u8) ?Parsed {
+    const p = split(query) orelse return null;
+    return if (p.to.len == 0) null else p;
+}
+
+fn split(query: []const u8) ?Parsed {
     var s = std.mem.trim(u8, query, " \t");
     var from: []const u8 = "";
     for (symbols) |sym| if (std.mem.startsWith(u8, s, sym.sym)) {
@@ -191,31 +196,131 @@ fn parse(query: []const u8) ?Parsed {
     };
     const head = calc.lead(s) orelse return null;
     const rest = std.mem.trim(u8, head.rest, " \t");
-    const target = if (from.len > 0) blk: {
-        if (rest.len < 4 or !(std.ascii.startsWithIgnoreCase(rest, "to ") or
-            std.ascii.startsWithIgnoreCase(rest, "in "))) return null;
-        break :blk rest[3..];
+    const destination = if (from.len > 0) blk: {
+        if (!separatorAt(rest, 0)) return null;
+        break :blk rest[2..];
     } else blk: {
         // The last separator leaves inches in a mixed amount ("5 ft 3 in to cm").
         var separator: ?usize = null;
         var at: usize = 1;
-        while (at + 4 <= rest.len) : (at += 1) {
-            if (rest[at] != ' ' or rest[at + 3] != ' ') continue;
-            const w = rest[at + 1 .. at + 3];
-            if (std.ascii.eqlIgnoreCase(w, "to") or std.ascii.eqlIgnoreCase(w, "in"))
-                separator = at;
+        while (at + 3 <= rest.len) : (at += 1) {
+            if (rest[at] != ' ' and rest[at] != '\t') continue;
+            if (at + 3 == rest.len and separator != null) continue;
+            if (separatorAt(rest, at + 1)) separator = at;
         }
         const end = separator orelse return null;
         from = std.mem.trim(u8, rest[0..end], " \t");
-        break :blk rest[end + 4 ..];
+        break :blk rest[end + 3 ..];
     };
-    const tail = std.mem.trim(u8, target, " \t");
+    const tail = std.mem.trim(u8, destination, " \t");
     const cut = opsStart(tail);
     const to = std.mem.trimEnd(u8, tail[0..cut], " \t");
-    return if (to.len == 0)
-        null
+    return .{ .amount = head.value, .from = from, .to = to, .ops = tail[cut..] };
+}
+
+fn separatorAt(s: []const u8, at: usize) bool {
+    if (s.len - at < 2) return false;
+    if (s.len > at + 2 and s[at + 2] != ' ' and s[at + 2] != '\t') return false;
+    const word = s[at..][0..2];
+    return std.ascii.eqlIgnoreCase(word, "to") or std.ascii.eqlIgnoreCase(word, "in");
+}
+
+pub const Pair = struct { from: []const u8, to: []const u8 };
+
+/// Canonical names in `buf` for currencies, static names for units.
+pub fn pairNames(from: []const u8, to: []const u8, buf: *[6]u8) ?Pair {
+    const a = unit(from);
+    const b = unit(to);
+    if (a != null or b != null) {
+        const x = a orelse return null;
+        const y = b orelse return null;
+        if (x.family != y.family or x == y) return null;
+        return .{ .from = first(x), .to = first(y) };
+    }
+    const f = code(from, buf[0..3]) orelse return null;
+    const t = code(to, buf[3..6]) orelse return null;
+    if (std.mem.eql(u8, f, t)) return null;
+    return .{ .from = f, .to = t };
+}
+
+pub fn pair(query: []const u8, buf: *[6]u8) ?Pair {
+    const p = parse(query) orelse return null;
+    const source = sourceAmount(p.amount, p.from);
+    return pairNames(if (source) |a| first(a.unit) else p.from, p.to, buf);
+}
+
+pub const Target = struct { from: []const u8, prefix: []const u8 };
+
+/// A conversion's target being typed; operators after it end completion.
+pub fn target(query: []const u8, buf: *[3]u8) ?Target {
+    const p = split(query) orelse return null;
+    if (p.ops.len > 0) return null;
+    const from = if (sourceAmount(p.amount, p.from)) |a|
+        first(a.unit)
     else
-        .{ .amount = head.value, .from = from, .to = to, .ops = tail[cut..] };
+        code(p.from, buf) orelse return null;
+    return .{ .from = from, .prefix = p.to };
+}
+
+const common = [_]Pair{
+    .{ .from = "cm", .to = "in" },    .{ .from = "in", .to = "cm" },
+    .{ .from = "mm", .to = "in" },    .{ .from = "m", .to = "ft" },
+    .{ .from = "ft", .to = "m" },     .{ .from = "yd", .to = "m" },
+    .{ .from = "km", .to = "mi" },    .{ .from = "mi", .to = "km" },
+    .{ .from = "oz", .to = "lb" },    .{ .from = "lb", .to = "kg" },
+    .{ .from = "kg", .to = "lb" },    .{ .from = "g", .to = "oz" },
+    .{ .from = "°C", .to = "°F" },
+    .{ .from = "°F", .to = "°C" },
+    .{ .from = "K", .to = "°C" },
+    .{ .from = "L", .to = "gal" },    .{ .from = "gal", .to = "L" },
+    .{ .from = "mL", .to = "floz" },  .{ .from = "floz", .to = "mL" },
+    .{ .from = "cup", .to = "mL" },   .{ .from = "m2", .to = "ft2" },
+    .{ .from = "ft2", .to = "m2" },   .{ .from = "km/h", .to = "mph" },
+    .{ .from = "mph", .to = "km/h" }, .{ .from = "h", .to = "min" },
+    .{ .from = "min", .to = "s" },    .{ .from = "s", .to = "min" },
+    .{ .from = "psi", .to = "bar" },  .{ .from = "bar", .to = "psi" },
+    .{ .from = "kJ", .to = "kcal" },  .{ .from = "kcal", .to = "kJ" },
+    .{ .from = "GB", .to = "MB" },    .{ .from = "MB", .to = "GB" },
+    .{ .from = "GiB", .to = "GB" },   .{ .from = "usd", .to = "eur" },
+    .{ .from = "eur", .to = "usd" },  .{ .from = "gbp", .to = "usd" },
+    .{ .from = "ttd", .to = "usd" },
+};
+
+/// Only the suffix is returned; accepting it remains the field's own action.
+pub fn completion(query: []const u8, choices: []const Pair, buf: []u8) []const u8 {
+    var currency: [3]u8 = undefined;
+    const t = target(query, &currency) orelse return "";
+    if (unit(t.from)) |from| {
+        if (unit(t.prefix)) |to| if (from.family == to.family) return "";
+    } else if (t.prefix.len == 3) return "";
+    for (choices) |p| if (std.ascii.eqlIgnoreCase(p.from, t.from)) {
+        if (suffix(query, t, p.to, buf)) |more| return more;
+    };
+    for (common) |p| if (std.ascii.eqlIgnoreCase(p.from, t.from)) {
+        if (suffix(query, t, p.to, buf)) |more| return more;
+    };
+    if (unit(t.from)) |from| {
+        for (&units) |*u| {
+            if (u.family != from.family or u == from) continue;
+            if (suffix(query, t, first(u), buf)) |more| return more;
+        }
+    } else {
+        for ([_][]const u8{ "usd", "eur", "gbp", "jpy", "cad" }) |to| {
+            if (suffix(query, t, to, buf)) |more| return more;
+        }
+    }
+    return "";
+}
+
+fn suffix(query: []const u8, t: Target, to: []const u8, buf: []u8) ?[]const u8 {
+    var names: [6]u8 = undefined;
+    _ = pairNames(t.from, to, &names) orelse return null;
+    if (!std.ascii.startsWithIgnoreCase(to, t.prefix) or to.len <= t.prefix.len) return null;
+    const space = t.prefix.len == 0 and query.len > 0 and
+        query[query.len - 1] != ' ' and query[query.len - 1] != '\t';
+    return std.fmt.bufPrint(buf, "{s}{s}", .{
+        if (space) " " else "", to[t.prefix.len..],
+    }) catch null;
 }
 
 /// Where the operators after a conversion's target begin ("usd * 12" at the
@@ -543,6 +648,36 @@ test "the parser splits on the first separator" {
     try testing.expectEqualStrings("$", d.from);
     try testing.expectEqualStrings("eur", d.to);
     try testing.expect(parse("10 km to * 2") == null);
+}
+
+test "partial conversion targets preserve dimensions, separators and typed prefixes" {
+    var buf: [unit_name_len + 1]u8 = undefined;
+    const choices = [_]Pair{
+        .{ .from = "cm", .to = "in" },
+        .{ .from = "bbd", .to = "ttd" },
+        .{ .from = "oz", .to = "kg" },
+    };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "12cm to", " in" },
+        .{ "12cm to ", "in" },
+        .{ "12 CM IN i", "n" },
+        .{ "12 oz to k", "g" },
+        .{ "12 BBD to t", "td" },
+        .{ "(2 + 3) bbd to ", "ttd" },
+        .{ "5 ft 3 in to c", "m" },
+    }) |case| try testing.expectEqualStrings(case[1], completion(case[0], &choices, &buf));
+    for ([_][]const u8{
+        "12cm to in",   "12 oz to kg",    "12 oz to kg *", "12 oz to / 2",
+        "12 foobar to", "12 cm tomorrow", "safari",        "bbd to",
+        "12 to",
+    }) |query| try testing.expectEqualStrings("", completion(query, &choices, &buf));
+    var names: [6]u8 = undefined;
+    try testing.expect(pairNames("cm", "kg", &names) == null);
+    try testing.expect(pairNames("ttd", "cm", &names) == null);
+    const p = pair("5 ft 3 in to centimeters", &names).?;
+    try testing.expectEqualStrings("ft", p.from);
+    try testing.expectEqualStrings("cm", p.to);
+    try expectUnit(12.0 / 2.54, "12cm to in");
 }
 
 const sample_table = [_]struct { []const u8, f64 }{

@@ -257,6 +257,34 @@ test "math being typed asks Google nothing while its card shows" {
     try std.testing.expectEqualStrings("2 + 3 is", web.asked[0..web.asked_len]);
 }
 
+test "conversion targets stay local and learn only when accepted or copied" {
+    const expect = std.testing;
+    var web: Web = .{};
+    var rig: Rig = undefined;
+    rig.init(expect.allocator);
+    defer rig.deinit();
+    try rig.mount(.{ .host = web.host() });
+    const s = &rig.s;
+    const t = &rig.t;
+    retype(t, "12cm to ");
+    try expect.expectEqual(@as(usize, 0), web.asked_len);
+    try expect.expectEqual(@as(usize, 0), s.tally.learning.conversions.items.len);
+    try expect.expect(t.shortcut(.{ .key = ui.Shortcut.tab }));
+    try expect.expectEqualStrings("12cm to in", s.query.text());
+    retype(t, "12 oz to ");
+    press(t, &.{.{ .insert = "kg" }});
+    try expect.expectEqual(@as(usize, 1), s.tally.learning.conversions.items.len);
+    press(t, &.{.{ .command = .insert_newline }});
+    retype(t, "1 oz to ");
+    press(t, &.{.{ .command = .move_right }});
+    try expect.expectEqualStrings("1 oz to kg", s.query.text());
+    try expect.expectEqual(@as(usize, 0), web.asked_len);
+    retype(t, "1 lb to ");
+    press(t, &.{.{ .command = .move_right }});
+    try expect.expectEqualStrings("1 lb to kg", s.query.text());
+    try expect.expectEqual(@as(usize, 3), s.tally.learning.conversions.items.len);
+}
+
 test "taken answers continue without leaking queries or changing on a refill" {
     const expect = std.testing;
     var web: Web = .{};

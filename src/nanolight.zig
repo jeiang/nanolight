@@ -96,6 +96,7 @@ pub const Nanolight = struct {
     held_h: f32 = 0,
     /// The query as it was shown: selected, so no completion after it yet.
     revealed: u64 = 0,
+    conversion_buf: [@import("convert.zig").unit_name_len + 1]u8 = undefined,
     /// Said in the footer in place of the name ("Updated to 0.1.3"), if set.
     note: []const u8 = "",
     /// What `note` says, when it is set here: its own bytes, not the

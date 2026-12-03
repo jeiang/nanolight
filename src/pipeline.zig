@@ -38,9 +38,10 @@ pub fn rebuild(s: *Nanolight) void {
     s.held_h = 0;
     fill(s);
     const words = s.query.words();
-    // Google is asked only for completions the rows would list: no card,
-    // no keyword (`res.google`), and no conversion waiting on rates.
-    const listed = s.res.google != null and !s.res.pending;
+    // Conversion targets are completed locally, without sending them to Google.
+    var currency: [3]u8 = undefined;
+    const converting = @import("convert.zig").target(words, &currency) != null;
+    const listed = s.res.google != null and !s.res.pending and !converting;
     const asks = listed and s.suggest_on and suggest.eligible(words);
     if (asks) {
         // The answer, or one to fewer letters, stands in meanwhile.

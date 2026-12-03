@@ -1,6 +1,7 @@
 //! Local query choices and recent use; lifetime counts remain the sync record's own.
 const std = @import("std");
 const search = @import("search.zig");
+const convert = @import("convert.zig");
 
 pub const half_life: i64 = 14 * std.time.s_per_day;
 const most: f64 = 32;
@@ -10,7 +11,7 @@ const query_max = 24;
 const path_max = 4096;
 // Six bytes per escaped byte, plus room for JSON fields and timestamps.
 const record_max = 6 * (max_recent * path_max + max_picks * (query_max + path_max)) +
-    128 * (max_recent + max_picks);
+    128 * (max_recent + 2 * max_picks);
 pub const learned: i32 = 300;
 
 fn uses(warm: i64, now: i64) f64 {
@@ -27,11 +28,16 @@ fn at(n: f64, now: i64) i64 {
 
 const Pick = struct { query: []const u8, path: []const u8 };
 const Recent = struct { path: []const u8, warm: i64 };
-const Record = struct { picks: []const Pick = &.{}, recent: []const Recent = &.{} };
+const Record = struct {
+    picks: []const Pick = &.{},
+    recent: []const Recent = &.{},
+    conversions: []const convert.Pair = &.{},
+};
 
 pub const Learning = struct {
     recent: std.StringArrayHashMapUnmanaged(i64) = .empty,
     picks: std.ArrayList(Pick) = .empty,
+    conversions: std.ArrayList(convert.Pair) = .empty,
 
     pub fn deinit(l: *Learning, gpa: std.mem.Allocator) void {
         for (l.recent.keys()) |path| gpa.free(path);
@@ -41,6 +47,8 @@ pub const Learning = struct {
             gpa.free(pick.path);
         }
         l.picks.deinit(gpa);
+        while (l.conversions.items.len > 0) l.dropConversion(gpa, 0);
+        l.conversions.deinit(gpa);
         l.* = .{};
     }
 
@@ -130,6 +138,34 @@ pub const Learning = struct {
         return latest;
     }
 
+    pub fn converted(l: *Learning, gpa: std.mem.Allocator, p: convert.Pair) void {
+        var buf: [6]u8 = undefined;
+        const canonical = convert.pairNames(p.from, p.to, &buf) orelse return;
+        // best effort: keep the saved choice if allocation fails.
+        const from = gpa.dupe(u8, canonical.from) catch return;
+        const to = gpa.dupe(u8, canonical.to) catch {
+            gpa.free(from);
+            return;
+        };
+        l.conversions.ensureUnusedCapacity(gpa, 1) catch {
+            gpa.free(from);
+            gpa.free(to);
+            return;
+        };
+        for (l.conversions.items, 0..) |old, i| if (std.mem.eql(u8, old.from, from)) {
+            l.dropConversion(gpa, i);
+            break;
+        };
+        if (l.conversions.items.len == max_picks) l.dropConversion(gpa, 0);
+        l.conversions.appendAssumeCapacity(.{ .from = from, .to = to });
+    }
+
+    fn dropConversion(l: *Learning, gpa: std.mem.Allocator, i: usize) void {
+        const p = l.conversions.orderedRemove(i);
+        gpa.free(p.from);
+        gpa.free(p.to);
+    }
+
     pub fn encode(l: *const Learning, gpa: std.mem.Allocator) ?[]u8 {
         var recent: [max_recent]Recent = undefined;
         for (l.recent.keys(), l.recent.values(), 0..) |path, w, i|
@@ -138,6 +174,7 @@ pub const Learning = struct {
         return std.json.Stringify.valueAlloc(gpa, Record{
             .picks = l.picks.items,
             .recent = recent[0..l.recent.count()],
+            .conversions = l.conversions.items,
         }, .{}) catch null;
     }
 
@@ -150,6 +187,7 @@ pub const Learning = struct {
             l.keep(gpa, r.path, @min(r.warm, at(most, now)));
         }
         for (parsed.value.picks) |p| l.teach(gpa, p.query, p.path);
+        for (parsed.value.conversions) |p| l.converted(gpa, p);
     }
 };
 
@@ -171,6 +209,9 @@ test "local learning persists by path, rejects malformed data and bounds untrust
     l.teach(t.allocator, " Ca ", "/Calendar");
     try t.expectEqualStrings("/Calendar", l.chosen("c").?);
     try t.expect(l.chosen("calc") == null);
+    l.converted(t.allocator, .{ .from = "BBD", .to = "TTD" });
+    l.converted(t.allocator, .{ .from = "ounces", .to = "pounds" });
+    l.converted(t.allocator, .{ .from = "oz", .to = "kilograms" });
     const encoded = l.encode(t.allocator).?;
     defer t.allocator.free(encoded);
     var copy: Learning = .{};
@@ -178,6 +219,25 @@ test "local learning persists by path, rejects malformed data and bounds untrust
     copy.parse(t.allocator, encoded, now);
     try t.expectEqualStrings("/Calendar", copy.chosen("CA").?);
     try t.expectEqual(l.boost("/Calendar", 0, now), copy.boost("/Calendar", 0, now));
+    var suffix: [convert.unit_name_len + 1]u8 = undefined;
+    try t.expectEqualStrings("ttd", convert.completion(
+        "12 bbd to ",
+        copy.conversions.items,
+        &suffix,
+    ));
+    try t.expectEqualStrings("kg", convert.completion(
+        "12 oz to ",
+        copy.conversions.items,
+        &suffix,
+    ));
+    copy.parse(t.allocator, "{\"conversions\":[{\"from\":\"oz\",\"to\":\"cm\"}," ++
+        "{\"from\":\"bad\\n\",\"to\":\"usd\"}]}", now);
+    try t.expectEqual(@as(usize, 2), copy.conversions.items.len);
+    try t.expectEqualStrings("kg", convert.completion(
+        "12 oz to ",
+        copy.conversions.items,
+        &suffix,
+    ));
     copy.parse(t.allocator, "{not json}", now);
     try t.expectEqualStrings("/Calendar", copy.chosen("ca").?);
     var key: [32]u8 = undefined;
@@ -188,6 +248,11 @@ test "local learning persists by path, rejects malformed data and bounds untrust
     }
     try t.expectEqual(max_recent, copy.recent.count());
     try t.expectEqual(max_picks, copy.picks.items.len);
+    for (0..max_picks + 5) |i| {
+        const from = [3]u8{ 'a', 'a' + @as(u8, @intCast(i / 26)), 'a' + @as(u8, @intCast(i % 26)) };
+        copy.converted(t.allocator, .{ .from = &from, .to = "usd" });
+    }
+    try t.expectEqual(max_picks, copy.conversions.items.len);
     copy.parse(t.allocator, "{\"recent\":[{\"path\":\"/future\",\"warm\":9223372036854775807}]," ++
         "\"picks\":[{\"query\":\"bad\\tkey\",\"path\":\"/bad\"}]}", now);
     try t.expect(copy.boost("/future", 0, now) <= 250);
