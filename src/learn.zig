@@ -8,6 +8,9 @@ const max_recent = @import("launch_counts.zig").max;
 const max_picks = 64;
 const query_max = 24;
 const path_max = 4096;
+// Six bytes per escaped byte, plus room for JSON fields and timestamps.
+const record_max = 6 * (max_recent * path_max + max_picks * (query_max + path_max)) +
+    128 * (max_recent + max_picks);
 pub const learned: i32 = 300;
 
 fn uses(warm: i64, now: i64) f64 {
@@ -139,7 +142,7 @@ pub const Learning = struct {
     }
 
     pub fn parse(l: *Learning, gpa: std.mem.Allocator, text: []const u8, now: i64) void {
-        if (text.len > 256 * 1024) return;
+        if (text.len > record_max) return;
         const parsed = std.json.parseFromSlice(Record, gpa, text, .{}) catch return;
         defer parsed.deinit();
         for (parsed.value.recent) |r| {
@@ -189,4 +192,16 @@ test "local learning persists by path, rejects malformed data and bounds untrust
         "\"picks\":[{\"query\":\"bad\\tkey\",\"path\":\"/bad\"}]}", now);
     try t.expect(copy.boost("/future", 0, now) <= 250);
     try t.expect(copy.chosen("bad") == null);
+    var path: [path_max]u8 = @splat('"');
+    for (0..max_recent) |i| {
+        _ = try std.fmt.bufPrint(&path, "/{d}", .{i});
+        copy.opened(t.allocator, &path, now + @as(i64, @intCast(i)) + 1);
+    }
+    const large = copy.encode(t.allocator).?;
+    defer t.allocator.free(large);
+    try t.expect(large.len > 256 * 1024);
+    var again: Learning = .{};
+    defer again.deinit(t.allocator);
+    again.parse(t.allocator, large, now);
+    try t.expectEqual(copy.recent.count(), again.recent.count());
 }
