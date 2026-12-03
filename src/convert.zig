@@ -221,6 +221,11 @@ fn parse(query: []const u8) ?Parsed {
 /// Where the operators after a conversion's target begin ("usd * 12" at the
 /// `*`), or `s.len`. A slash between letters is a unit's own ("km/h").
 fn opsStart(s: []const u8) usize {
+    if (unitPrefix(s)) |known| {
+        var end = known.len;
+        while (end < s.len and (s[end] == ' ' or s[end] == '\t')) end += 1;
+        return end;
+    }
     for (s, 0..) |ch, i| {
         const in_unit = ch == '/' and i > 0 and i + 1 < s.len and
             std.ascii.isAlphabetic(s[i - 1]) and std.ascii.isAlphabetic(s[i + 1]);
@@ -722,6 +727,8 @@ test "mixed amounts, pressure and energy stay within their dimensions" {
     try expectUnit(1000, "1 bar to hpa");
     try expectUnit(3_600_000, "1 kWh to J");
     try expectUnit(4.184, "1 kcal to kJ");
+    try expectUnit(1000, "1 kWh to watt-hours");
+    try expectUnit(1, "1 Wh to watt hour");
     for ([_][]const u8{
         "5 ft 3 kg to cm", "5 ft 3 to cm", "10 c 2 c to f", "5 ft -3 in to cm",
     }) |q| try testing.expect(answer(q, null) == null);
