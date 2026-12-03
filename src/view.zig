@@ -205,6 +205,7 @@ fn header(s: *Nanolight, c: *ui.Context, p: Palette) bool {
         .color = p.text,
     });
     capQuery(s);
+    if (r.accepted) s.tally.converted(s.index.gpa, s.query.words());
     return r.submitted;
 }
 
@@ -220,9 +221,16 @@ fn capQuery(s: *Nanolight) void {
 /// → "ari"), else Google's first completion that goes on from the
 /// words ("liquid gl" → "ass"), so it is one key away, not a walk
 /// down the rows. Return never takes it: Return is the selected row.
-fn completion(s: *const Nanolight) []const u8 {
+fn completion(s: *Nanolight) []const u8 {
     const q = s.query.text();
     if (q.len == 0 or s.query.hash() == s.revealed) return "";
+    var currency: [3]u8 = undefined;
+    if (@import("convert.zig").target(q, &currency) != null)
+        return @import("convert.zig").completion(
+            q,
+            s.tally.learning.conversions.items,
+            &s.conversion_buf,
+        );
     const r = s.res.first() orelse return "";
     const completes = row_views.get(r.kind).completes orelse return "";
     return completes(s, r, q);
@@ -232,7 +240,7 @@ fn completion(s: *const Nanolight) []const u8 {
 /// those found), or what the field completes.
 const Tab = union(enum) { file: u32, completion: []const u8, answer };
 
-fn tab(s: *const Nanolight) ?Tab {
+fn tab(s: *Nanolight) ?Tab {
     if (s.selected()) |r| if (r.kind == .calc and s.res.taken != null) return .answer;
     if (pipeline.tabFile(s)) |i| return .{ .file = i };
     const more = completion(s);
@@ -268,6 +276,7 @@ fn take(s: *Nanolight, more: []const u8) void {
     @memcpy(buf[q.len..][0..more.len], more);
     const len = q.len + more.len;
     s.query.set(buf[0..len]);
+    s.tally.converted(s.index.gpa, s.query.words());
     s.query.field.want_selection = .{ len, len };
 }
 
@@ -620,6 +629,7 @@ fn calcFooter(s: *Nanolight, c: *ui.Context, p: Palette, _: Row) void {
 
 fn copyAnswer(s: *Nanolight, c: *ui.Context, _: Row) void {
     if (s.res.copy.len == 0) return;
+    s.tally.converted(s.index.gpa, s.query.words());
     c.clipboard.write(c.clipboard.ctx, s.res.copy);
     s.copied_at = c.time;
     s.last = s.res.taken;

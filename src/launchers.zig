@@ -259,6 +259,13 @@ pub const Tally = struct {
         t.saveLearning(gpa);
     }
 
+    pub fn converted(t: *Tally, gpa: std.mem.Allocator, query: []const u8) void {
+        var buf: [6]u8 = undefined;
+        const p = @import("convert.zig").pair(query, &buf) orelse return;
+        t.learning.converted(gpa, p);
+        t.saveLearning(gpa);
+    }
+
     fn saveLearning(t: *const Tally, gpa: std.mem.Allocator) void {
         const kv = t.kv orelse return;
         const text = t.learning.encode(gpa) orelse return;
