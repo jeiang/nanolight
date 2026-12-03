@@ -274,6 +274,8 @@ fn take(s: *Nanolight, more: []const u8) void {
 fn list(s: *Nanolight, c: *ui.Context, p: Palette) void {
     const box = ui.div(c).column().wFull().p(chrome.list_pad);
     defer box.end();
+    ui.access.describe(c, box.index, .{ .role = .listbox, .label = "Results" });
+    ui.access.controls(c, s.query.field.last_id, box.id());
     // Where the selected row is, so the highlight can slide to it.
     var y: f32 = 0;
     var sel_y: f32 = 0;
@@ -304,6 +306,14 @@ fn row(s: *Nanolight, c: *ui.Context, p: Palette, i: usize, r: Row) void {
     const d = ui.div(c).row().wFull().h(pipeline.rowHeight(r.kind)).px(chrome.row_px)
         .gap(chrome.row_gap).itemsCenter().control();
     defer d.end();
+    ui.access.describe(c, d.index, .{
+        .role = .option,
+        .selected = i == s.sel,
+        .enabled = r.kind != .calc or !s.res.pending,
+        .hint = results.providers.get(r.kind).action,
+        .position = @intCast(i + 1),
+        .set_size = @intCast(s.res.n),
+    });
     if (d.clicked()) {
         s.sel = i;
         activate(s, c);
