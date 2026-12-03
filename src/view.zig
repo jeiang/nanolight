@@ -166,7 +166,12 @@ fn keys(s: *Nanolight, c: *ui.Context) void {
     if (tab(s)) |what| if (c.shortcut(.{ .key = S.tab })) switch (what) {
         .file => |i| pipeline.takeFile(s, i),
         .completion => |more| take(s, more),
+        .answer => takeAnswer(s),
     };
+    if (rightAtEnd(s, c)) {
+        takeAnswer(s);
+        c.input.ops = &.{};
+    }
     const n = s.res.n;
     if (chrome.moveDown(c)) {
         if (n > 0) s.sel = (s.sel + 1) % n;
@@ -225,12 +230,34 @@ fn completion(s: *const Nanolight) []const u8 {
 
 /// What Tab puts in the field: a found file's path (its place among
 /// those found), or what the field completes.
-const Tab = union(enum) { file: u32, completion: []const u8 };
+const Tab = union(enum) { file: u32, completion: []const u8, answer };
 
 fn tab(s: *const Nanolight) ?Tab {
+    if (s.selected()) |r| if (r.kind == .calc and s.res.taken != null) return .answer;
     if (pipeline.tabFile(s)) |i| return .{ .file = i };
     const more = completion(s);
     return if (more.len > 0) .{ .completion = more } else null;
+}
+
+fn rightAtEnd(s: *const Nanolight, c: *const ui.Context) bool {
+    const r = s.selected() orelse return false;
+    if (r.kind != .calc or s.res.taken == null or c.input.ops.len != 1) return false;
+    if (s.query.field.want_selection != null) return false;
+    const edit = c.edits.get(s.query.field.last_id) orelse return false;
+    if (edit.marked != null or edit.anchor != edit.caret or edit.caret != s.query.text().len)
+        return false;
+    return switch (c.input.ops[0]) {
+        .command => |cmd| cmd == .move_right,
+        else => false,
+    };
+}
+
+fn takeAnswer(s: *Nanolight) void {
+    s.last = s.res.taken orelse return;
+    s.query.set(s.res.copy);
+    s.carried = s.query.hash();
+    const end = s.query.text().len;
+    s.query.field.want_selection = .{ end, end };
 }
 
 fn take(s: *Nanolight, more: []const u8) void {
@@ -422,7 +449,7 @@ const RowView = struct {
 };
 
 const row_views = std.enums.EnumArray(Kind, RowView).init(.{
-    .calc = .{ .body = calcBody, .activate = copyAnswer },
+    .calc = .{ .body = calcBody, .activate = copyAnswer, .footer = calcFooter },
     .app = .{
         .body = appBody,
         .picture = appPicture,
@@ -572,10 +599,20 @@ fn quicklinkFooter(s: *Nanolight, c: *ui.Context, p: Palette, r: Row) void {
     ui.kbd(c, "↩");
 }
 
+fn calcFooter(s: *Nanolight, c: *ui.Context, p: Palette, _: Row) void {
+    if (s.res.taken == null) return;
+    ui.text(c, "Continue", p.action());
+    ui.kbd(c, "⇥");
+    chrome.keySep(c, p);
+    ui.text(c, "Copy Answer", p.action());
+    ui.kbd(c, "↩");
+}
+
 fn copyAnswer(s: *Nanolight, c: *ui.Context, _: Row) void {
     if (s.res.copy.len == 0) return;
     c.clipboard.write(c.clipboard.ctx, s.res.copy);
     s.copied_at = c.time;
+    s.last = s.res.taken;
 }
 
 fn openApp(s: *Nanolight, _: *ui.Context, r: Row) void {

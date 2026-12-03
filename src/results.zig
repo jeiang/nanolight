@@ -15,6 +15,7 @@ const std = @import("std");
 const search = @import("search.zig");
 const files = @import("files.zig");
 const calc = @import("calc.zig");
+const memory = @import("answer_memory.zig");
 const convert = @import("convert.zig");
 const rates_table = @import("rates_table.zig");
 const panes = @import("settings_panes.zig");
@@ -296,23 +297,28 @@ fn rankFiles(r: *Results, in: *const Input) void {
 
 /// The answer card's: `text`, the words without the operators they end
 /// with, and what that works out to.
-pub const Math = struct {
-    text: []const u8,
-    answer: union(enum) { value: f64, conversion: convert.Answer },
-};
+pub const Math = memory.Resolved;
 
 /// The card for the query's `words`, converting money by `table` when in
 /// hand. Operators they end with are left off ("2 + 3 *", "500 usd to eur
 /// *"), so the card stays while the next number is typed.
-pub fn math(words: []const u8, table: ?*const rates_table.Rates) ?Math {
+pub fn math(
+    words: []const u8,
+    table: ?*const rates_table.Rates,
+    last: ?memory.Last,
+    buf: []u8,
+) ?Math {
     const text = calc.trimOps(words);
-    if (calc.eval(text)) |v| return .{ .text = text, .answer = .{ .value = v } };
     const by: ?convert.Lookup = if (table) |x|
         .{ .ctx = x, .perUsd = rates_table.Rates.perUsd, .date = x.date }
     else
         null;
-    const a = convert.answer(text, by) orelse return null;
-    return .{ .text = text, .answer = .{ .conversion = a } };
+    if (last) |l| if (memory.leads(text)) {
+        if (memory.resolve(text, l, by, buf)) |m| return m;
+    };
+    if (calc.eval(text)) |v| return .{ .text = text, .answer = .{ .value = v } };
+    if (convert.answer(text, by)) |a| return .{ .text = text, .answer = .{ .conversion = a } };
+    return memory.resolve(text, last orelse return null, by, buf);
 }
 
 /// A whole answer is shown in hexadecimal too below this, and its room.
@@ -330,6 +336,8 @@ comptime {
 pub const Input = struct {
     /// The query's words (`Query.words`): nothing blank at either end.
     words: []const u8,
+    base: ?memory.Last = null,
+    carried: bool = false,
     /// The apps and script commands, and how often each thing was opened
     /// (panes, commands and files too): the most opened apps and scripts
     /// are listed for no words.
@@ -366,7 +374,8 @@ pub const Results = struct {
     /// it, and the line under the answer (the rate and its day).
     copy_buf: [line_len]u8 = undefined,
     copy: []const u8 = "",
-    expr_buf: [line_len]u8 = undefined,
+    expr_buf: [memory.text_max]u8 = undefined,
+    taken: ?memory.Last = null,
     expr: []const u8 = "",
     note_buf: [convert.rate_line_len]u8 = undefined,
     note: []const u8 = "",
@@ -411,15 +420,19 @@ pub const Results = struct {
             for (opened[0..n]) |x| r.push(launcherRow(x, .{ .score = 0 }));
             return;
         }
-        const card = math(words, in.rates.table);
+        const card: ?Math = if (in.carried and in.base != null)
+            .{ .text = words, .answer = .{ .value = in.base.?.value } }
+        else
+            math(words, in.rates.table, in.base, &r.expr_buf);
         if (card) |m| switch (m.answer) {
-            .value => |v| r.calcRow(v, m.text, words.len),
+            .value => |v| r.calcRow(v, m.text, !std.mem.eql(u8, m.text, words)),
             .conversion => |a| {
                 r.pending = a == .pending;
                 r.convertRow(a, in.rates.failed);
                 r.push(.{ .kind = .calc });
             },
         };
+        if (in.carried) r.taken = in.base;
         // An answer is the point: only what opens by name is listed with it.
         // A card waiting on rates is not an answer yet.
         const answered = card != null and !r.pending;
@@ -471,15 +484,17 @@ pub const Results = struct {
         r.note = "";
         r.need_rates = false;
         r.pending = false;
+        r.taken = null;
     }
 
     /// The math's card for `v`: shown, copied, in hexadecimal when whole,
     /// and, when `text` is the start of a longer query, the expression so far.
-    fn calcRow(r: *Results, v: f64, text: []const u8, query_len: usize) void {
+    fn calcRow(r: *Results, v: f64, text: []const u8, show_expr: bool) void {
         r.answer = calc.format(&r.answer_buf, v, true);
         r.copy = calc.format(&r.copy_buf, v, false);
-        if (text.len < query_len and text.len <= r.expr_buf.len) {
-            @memcpy(r.expr_buf[0..text.len], text);
+        r.taken = .{ .value = v };
+        if (show_expr and text.len <= r.expr_buf.len) {
+            std.mem.copyForwards(u8, r.expr_buf[0..text.len], text);
             r.expr = r.expr_buf[0..text.len];
         }
         r.hex = "";
@@ -508,6 +523,7 @@ pub const Results = struct {
         const copy = r.copy_buf[0..convert.number_len];
         switch (a) {
             .unit => |u| {
+                r.taken = .{ .value = u.value, .unit = u.to };
                 r.answer = convert.formatUnit(&r.answer_buf, u, true);
                 r.copy = convert.formatUnitValue(copy, u.value, false);
                 r.expr = std.fmt.bufPrint(
@@ -517,6 +533,7 @@ pub const Results = struct {
                 ) catch unreachable;
             },
             .money => |m| {
+                r.taken = .{ .value = m.value };
                 r.need_rates = true;
                 r.answer = std.fmt.bufPrint(
                     &r.answer_buf,
@@ -1096,18 +1113,19 @@ test "Clipboard History competes with apps by its name's match" {
 
 test "math is what the card takes: trailing operators, conversions, money by the table" {
     const t = std.testing;
+    var buf: [memory.text_max]u8 = undefined;
     for ([_][]const u8{ "2 + 3", "2 + 3 *", " 2 * 3 − ", "10 km to mi", "10 km to mi *" }) |q|
-        try t.expect(math(q, null) != null);
+        try t.expect(math(q, null, null, &buf) != null);
     // "2 +" is "2" so far: no operator, no card.
     for ([_][]const u8{ "", "42", "2 +", "safari", "10 km report", "10 m to min" }) |q|
-        try t.expect(math(q, null) == null);
+        try t.expect(math(q, null, null, &buf) == null);
     // Money waits for a table; with one, only the codes it has convert.
-    try t.expect(math("100 usd to xyz", null) != null);
+    try t.expect(math("100 usd to xyz", null, null, &buf) != null);
     var table = rates_table.Rates.parse(
         t.allocator,
         "{\"date\":\"2026-11-03\",\"usd\":{\"usd\":1}}",
     ).?;
     defer table.deinit();
-    try t.expect(math("100 usd to usd", &table) != null);
-    try t.expect(math("100 usd to xyz", &table) == null);
+    try t.expect(math("100 usd to usd", &table, null, &buf) != null);
+    try t.expect(math("100 usd to xyz", &table, null, &buf) == null);
 }

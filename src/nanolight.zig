@@ -65,6 +65,10 @@ pub const Nanolight = struct {
     /// was opened, and where it is kept.
     tally: launchers.Tally = .{},
     query: Query = .{},
+    last: ?@import("answer_memory.zig").Last = null,
+    base: ?@import("answer_memory.zig").Last = null,
+    base_for: u64 = 0,
+    carried: u64 = 0,
     res: results.Results = .{},
     sel: usize = 0,
     host: Host,

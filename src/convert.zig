@@ -7,7 +7,18 @@ const std = @import("std");
 const assert = std.debug.assert;
 const calc = @import("calc.zig");
 
-const Family = enum { length, mass, temperature, volume, area, speed, data, time };
+const Family = enum {
+    length,
+    mass,
+    temperature,
+    volume,
+    area,
+    speed,
+    data,
+    time,
+    pressure,
+    energy,
+};
 
 /// `names` are comma-separated, matched in any case; the first is shown. A value in
 /// the family's base unit is `v * scale + offset`.
@@ -99,6 +110,28 @@ const units = [_]Unit{
     .{ .family = .time, .names = "wk,week,weeks", .scale = 7 * 86400 },
     .{ .family = .time, .names = "mo,month,months", .scale = 2629746 },
     .{ .family = .time, .names = "y,yr,yrs,year,years", .scale = 31556952 },
+    .{ .family = .pressure, .names = "Pa,pascal,pascals", .scale = 1 },
+    .{ .family = .pressure, .names = "hPa,mbar,hectopascal,hectopascals,millibar", .scale = 100 },
+    .{ .family = .pressure, .names = "kPa,kilopascal,kilopascals", .scale = 1000 },
+    .{ .family = .pressure, .names = "bar,bars", .scale = 100_000 },
+    .{ .family = .pressure, .names = "atm,atmosphere,atmospheres", .scale = 101_325 },
+    .{ .family = .pressure, .names = "psi", .scale = 0.45359237 * 9.80665 / 0.00064516 },
+    .{ .family = .pressure, .names = "mmHg", .scale = 133.322387415 },
+    .{ .family = .energy, .names = "J,joule,joules", .scale = 1 },
+    .{ .family = .energy, .names = "kJ,kilojoule,kilojoules", .scale = 1000 },
+    .{ .family = .energy, .names = "cal,calorie,calories", .scale = 4.184 },
+    .{ .family = .energy, .names = "kcal,kilocalorie,kilocalories", .scale = 4184 },
+    .{ .family = .energy, .names = "Wh,watt-hour,watt-hours,watt hour,watt hours", .scale = 3600 },
+    .{
+        .family = .energy,
+        .names = "kWh,kilowatt-hour,kilowatt-hours,kilowatt hour,kilowatt hours",
+        .scale = 3_600_000,
+    },
+    .{
+        .family = .energy,
+        .names = "BTU,british thermal unit,british thermal units",
+        .scale = 1055.05585262,
+    },
 };
 
 /// The longest unit name an answer gives (`first`), for the room it is shown in.
@@ -163,16 +196,18 @@ fn parse(query: []const u8) ?Parsed {
             std.ascii.startsWithIgnoreCase(rest, "in "))) return null;
         break :blk rest[3..];
     } else blk: {
-        // The first " to " or " in " with something before it ("10 in in cm").
+        // The last separator leaves inches in a mixed amount ("5 ft 3 in to cm").
+        var separator: ?usize = null;
         var at: usize = 1;
         while (at + 4 <= rest.len) : (at += 1) {
             if (rest[at] != ' ' or rest[at + 3] != ' ') continue;
             const w = rest[at + 1 .. at + 3];
-            if (!std.ascii.eqlIgnoreCase(w, "to") and !std.ascii.eqlIgnoreCase(w, "in")) continue;
-            from = std.mem.trim(u8, rest[0..at], " \t");
-            break :blk rest[at + 4 ..];
+            if (std.ascii.eqlIgnoreCase(w, "to") or std.ascii.eqlIgnoreCase(w, "in"))
+                separator = at;
         }
-        return null;
+        const end = separator orelse return null;
+        from = std.mem.trim(u8, rest[0..end], " \t");
+        break :blk rest[end + 4 ..];
     };
     const tail = std.mem.trim(u8, target, " \t");
     const cut = opsStart(tail);
@@ -228,15 +263,16 @@ pub const Answer = union(enum) {
 /// through the operators after them.
 pub fn answer(query: []const u8, rates: ?Lookup) ?Answer {
     const p = parse(query) orelse return null;
-    const a = unit(p.from);
+    const source = sourceAmount(p.amount, p.from);
     const b = unit(p.to);
-    if (a != null or b != null) {
-        const x = a orelse return null;
+    if (source != null or b != null) {
+        const a = source orelse return null;
+        const x = a.unit;
         const y = b orelse return null;
         if (x.family != y.family) return null;
-        const v = calc.carry(((p.amount * x.scale + x.offset) - y.offset) / y.scale, p.ops) orelse
+        const v = calc.carry(((a.amount * x.scale + x.offset) - y.offset) / y.scale, p.ops) orelse
             return null;
-        return .{ .unit = .{ .amount = p.amount, .value = v, .from = first(x), .to = first(y) } };
+        return .{ .unit = .{ .amount = a.amount, .value = v, .from = first(x), .to = first(y) } };
     }
     var fb: [3]u8 = undefined;
     var tb: [3]u8 = undefined;
@@ -263,6 +299,46 @@ pub fn answer(query: []const u8, rates: ?Lookup) ?Answer {
     _ = std.ascii.upperString(&m.from, f);
     _ = std.ascii.upperString(&m.to, t);
     return .{ .money = m };
+}
+
+const Amount = struct { amount: f64, unit: *const Unit };
+
+fn sourceAmount(value: f64, text: []const u8) ?Amount {
+    if (unit(text)) |u| return .{ .amount = value, .unit = u };
+    const head = unitPrefix(text) orelse return null;
+    if (head.u.family == .temperature) return null;
+    var total = value;
+    var rest = std.mem.trim(u8, text[head.len..], " \t");
+    var parts: usize = 1;
+    while (rest.len > 0) {
+        if (parts == 8) return null;
+        const number = calc.lead(rest) orelse return null;
+        if (number.value < 0) return null;
+        const tail = std.mem.trimStart(u8, number.rest, " \t");
+        const next = unitPrefix(tail) orelse return null;
+        if (next.u.family != head.u.family) return null;
+        const signed = if (value < 0) -number.value else number.value;
+        total += signed * next.u.scale / head.u.scale;
+        rest = std.mem.trim(u8, tail[next.len..], " \t");
+        parts += 1;
+    }
+    if (!std.math.isFinite(total)) return null;
+    return .{ .amount = total, .unit = head.u };
+}
+
+const UnitPrefix = struct { u: *const Unit, len: usize };
+
+fn unitPrefix(text: []const u8) ?UnitPrefix {
+    var best: ?UnitPrefix = null;
+    for (&units) |*u| {
+        var names = std.mem.splitScalar(u8, u.names, ',');
+        while (names.next()) |name| {
+            if (!std.ascii.startsWithIgnoreCase(text, name)) continue;
+            if (text.len > name.len and std.ascii.isAlphabetic(text[name.len])) continue;
+            if (best == null or name.len > best.?.len) best = .{ .u = u, .len = name.len };
+        }
+    }
+    return best;
 }
 
 fn first(u: *const Unit) []const u8 {
@@ -635,4 +711,18 @@ test "an amount too long to write out is scientific in the row and the copy" {
     const u = answer("1e70 km to m", null).?.unit;
     try testing.expectEqualStrings("1e73 m", formatUnit(&line, u, true));
     try testing.expectEqualStrings("1e73", formatUnitValue(&buf, u.value, false));
+}
+
+test "mixed amounts, pressure and energy stay within their dimensions" {
+    try expectUnit(160.02, "5 ft 3 in to cm");
+    try expectUnit(-160.02, "-5 ft 3 in to cm");
+    try expectUnit(90, "1 h 30 min to min");
+    try expectUnit(29.5735295625, "1 fl oz to ml");
+    try expectUnit(101.325, "1 atm to kPa");
+    try expectUnit(1000, "1 bar to hpa");
+    try expectUnit(3_600_000, "1 kWh to J");
+    try expectUnit(4.184, "1 kcal to kJ");
+    for ([_][]const u8{
+        "5 ft 3 kg to cm", "5 ft 3 to cm", "10 c 2 c to f", "5 ft -3 in to cm",
+    }) |q| try testing.expect(answer(q, null) == null);
 }

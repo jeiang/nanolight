@@ -25,6 +25,12 @@ const assert = std.debug.assert;
 /// in hand. The launcher calls it once a frame, before anything reads them.
 pub fn rebuild(s: *Nanolight) void {
     if (!s.query.changed()) return;
+    const hash = s.query.hash();
+    if (hash != s.base_for) {
+        s.base = s.last;
+        s.base_for = hash;
+        s.copied_at = -10;
+    }
     findFiles(s);
     s.web.n = 0;
     const held = @max(s.held_h, rowsHeight(s));
@@ -53,8 +59,10 @@ pub fn rebuild(s: *Nanolight) void {
 /// the answer card takes is not searched for.
 fn findFiles(s: *Nanolight) void {
     const q = s.query.words();
-    if (platform.files and s.files_on and
-        (paths.isPath(q) or (spotlight.eligible(q) and results.math(q, s.ratesTable()) == null)))
+    var buf: [@import("answer_memory.zig").text_max]u8 = undefined;
+    if (platform.files and s.files_on and s.query.hash() != s.carried and
+        (paths.isPath(q) or (spotlight.eligible(q) and
+            results.math(q, s.ratesTable(), s.base, &buf) == null)))
     {
         s.found.filter(q);
         if (s.host.files) |ask| ask.func(ask.ctx, q);
@@ -97,6 +105,8 @@ fn buildRows(s: *Nanolight, status: rates_table.Status) bool {
     var said: [suggest.max_rows][]const u8 = undefined;
     s.res.build(.{
         .words = s.query.words(),
+        .base = s.base,
+        .carried = s.query.hash() == s.carried,
         .from = s.launchable(),
         .starters = s.starters,
         .quicklinks = s.links(),
