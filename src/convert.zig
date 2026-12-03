@@ -729,6 +729,8 @@ test "mixed amounts, pressure and energy stay within their dimensions" {
     try expectUnit(4.184, "1 kcal to kJ");
     try expectUnit(1000, "1 kWh to watt-hours");
     try expectUnit(1, "1 Wh to watt hour");
+    try expectUnit(30_000, "200 * 15% km to m");
+    try expectUnit(55_000, "50 + 10% km to m");
     for ([_][]const u8{
         "5 ft 3 kg to cm", "5 ft 3 to cm", "10 c 2 c to f", "5 ft -3 in to cm",
     }) |q| try testing.expect(answer(q, null) == null);

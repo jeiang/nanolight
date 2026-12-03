@@ -223,8 +223,12 @@ const Parser = struct {
         if (p.i == p.s.len or p.s[p.i] != '%') return false;
         const rest = std.mem.trimStart(u8, p.s[p.i + 1 ..], " ");
         if (rest.len > 0) {
-            const follows = std.ascii.isDigit(rest[0]) or rest[0] == '.' or rest[0] == '(' or
-                (std.ascii.isAlphabetic(rest[0]) and !startsWord(rest, "of"));
+            var end: usize = 0;
+            while (end < rest.len and std.ascii.isAlphabetic(rest[end])) end += 1;
+            const name = rest[0..end];
+            const named = std.ascii.eqlIgnoreCase(name, "pi") or
+                std.ascii.eqlIgnoreCase(name, "e") or std.meta.stringToEnum(Func, name) != null;
+            const follows = std.ascii.isDigit(rest[0]) or rest[0] == '.' or rest[0] == '(' or named;
             if (follows) return false;
         }
         while (p.entries_len > 0) {
