@@ -409,6 +409,7 @@ test "a query the answer card takes is not searched for as a file" {
     const s = &rig.s;
     s.host = asks.host();
     s.turn(.files, true);
+    s.last = .{ .value = 20 };
     // Math typed so far, and conversions: the card shows, no search starts.
     const cards = [_][]const u8{
         "2 + 3",
@@ -416,6 +417,8 @@ test "a query the answer card takes is not searched for as a file" {
         "10 km to mi",
         "10 km to mi *",
         "100 usd to ttd",
+        "/2",
+        "ans * 2",
     };
     for (cards) |q| {
         s.query.set(q);

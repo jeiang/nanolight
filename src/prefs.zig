@@ -35,6 +35,7 @@ pub const Key = enum {
     account_synced,
     /// How often each thing was opened: "<key>\t<count>" lines (launch_counts.zig).
     launches,
+    learning,
     /// Where file search looks, and what it leaves out (files_live.zig).
     files_locations,
     files_exclusions,
@@ -86,6 +87,7 @@ fn spec(k: Key) Spec {
         .sync_at => .{ .name = "nanolight.sync.at", .kind = .int },
         .account_synced => .{ .name = "nanolight.account.synced", .kind = .text },
         .launches => .{ .name = "nanolight.launches", .kind = .text },
+        .learning => .{ .name = "nanolight.learning", .kind = .text },
         .files_locations => .{ .name = "nanolight.files.locations", .kind = .text },
         .files_exclusions => .{ .name = "nanolight.files.exclusions", .kind = .text },
         .rates_at => .{ .name = "nanolight.rates.at", .kind = .int },

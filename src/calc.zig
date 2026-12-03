@@ -67,6 +67,7 @@ pub fn trimOps(s: []const u8) []const u8 {
             continue;
         }
         for (spellings) |w| {
+            if (w.op == .rem) continue;
             if (s[end - 1] == w.ascii) {
                 end -= 1;
                 continue :trim;
@@ -104,6 +105,7 @@ const Parser = struct {
     /// An operator or a function was seen: this is math, not a name.
     math: bool = false,
     values: [stack_max]f64 = undefined,
+    percentages: [stack_max]bool = undefined,
     values_len: usize = 0,
     entries: [stack_max]Entry = undefined,
     entries_len: usize = 0,
@@ -182,6 +184,7 @@ const Parser = struct {
     /// an operand follows) or the end of the expression (false).
     fn operator(p: *Parser) Error!bool {
         while (true) {
+            if (try p.percent()) continue;
             const o = p.binary() orelse {
                 if (p.opens == 0) return false;
                 if (!p.op(')', "")) return error.Syntax;
@@ -206,8 +209,40 @@ const Parser = struct {
     }
 
     fn binary(p: *Parser) ?Op {
+        p.skip();
+        if (p.percentages[p.values_len - 1] and startsWord(p.s[p.i..], "of")) {
+            p.i += 2;
+            return .mul;
+        }
         inline for (spellings) |w| if (p.op(w.ascii, w.utf8)) return w.op;
         return null;
+    }
+
+    fn percent(p: *Parser) Error!bool {
+        p.skip();
+        if (p.i == p.s.len or p.s[p.i] != '%') return false;
+        const rest = std.mem.trimStart(u8, p.s[p.i + 1 ..], " ");
+        if (rest.len > 0) {
+            var end: usize = 0;
+            while (end < rest.len and std.ascii.isAlphabetic(rest[end])) end += 1;
+            const name = rest[0..end];
+            const named = std.ascii.eqlIgnoreCase(name, "pi") or
+                std.ascii.eqlIgnoreCase(name, "e") or std.meta.stringToEnum(Func, name) != null;
+            const follows = std.ascii.isDigit(rest[0]) or rest[0] == '.' or rest[0] == '(' or named;
+            if (follows) return false;
+        }
+        while (p.entries_len > 0) {
+            const top = p.entries[p.entries_len - 1];
+            if (top != .op or top.op != .pow) break;
+            p.entries_len -= 1;
+            try p.apply(.pow);
+        }
+        const i = p.values_len - 1;
+        if (p.percentages[i]) return error.Syntax;
+        p.values[i] /= 100;
+        p.percentages[i] = true;
+        p.i += 1;
+        return true;
     }
 
     fn open(p: *Parser, o: Open) Error!void {
@@ -229,6 +264,7 @@ const Parser = struct {
                     assert(p.values_len > 0);
                     const v = try call(o.func, p.values[p.values_len - 1]);
                     p.values[p.values_len - 1] = if (o.negate) -v else v;
+                    p.percentages[p.values_len - 1] = false;
                     return;
                 },
             }
@@ -239,10 +275,12 @@ const Parser = struct {
         assert(p.values_len >= 2);
         const a = p.values[p.values_len - 2];
         const b = p.values[p.values_len - 1];
+        const relative = p.percentages[p.values_len - 1];
         p.values_len -= 1;
+        p.percentages[p.values_len - 1] = false;
         p.values[p.values_len - 1] = switch (o) {
-            .add => a + b,
-            .sub => a - b,
+            .add => a + if (relative) a * b else b,
+            .sub => a - if (relative) a * b else b,
             .mul => a * b,
             .div => if (b == 0) return error.Domain else a / b,
             .rem => if (b == 0) return error.Domain else @rem(a, b),
@@ -253,6 +291,7 @@ const Parser = struct {
     fn pushValue(p: *Parser, v: f64) Error!void {
         if (p.values_len == stack_max) return error.Depth;
         p.values[p.values_len] = v;
+        p.percentages[p.values_len] = false;
         p.values_len += 1;
     }
 
@@ -512,7 +551,8 @@ test "one operator set: the parser's, at a start and an end" {
     const t = std.testing;
     inline for (.{ "^", "*", "×", "/", "÷", "%", "+", "-", "−" }) |o| {
         try t.expectEqual(@as(usize, o.len), opLen(o ++ " 2"));
-        try t.expectEqualStrings("2", trimOps("2 " ++ o));
+        const trimmed = if (std.mem.eql(u8, o, "%")) "2 %" else "2";
+        try t.expectEqualStrings(trimmed, trimOps("2 " ++ o));
         try t.expect(carry(2, o ++ " 2") != null);
     }
     try t.expectEqual(@as(usize, 0), opLen("2"));
@@ -573,4 +613,28 @@ test "nesting within the stack is math as usual" {
     try t.expectEqual(@as(?f64, -2), eval("-sqrt (4) + 0"));
     try t.expectEqual(@as(?f64, 3), eval("10 - 4 - 3"));
     try t.expectEqual(@as(?f64, 5), eval("40 / 4 / 2"));
+}
+
+fn startsWord(s: []const u8, word: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(s, word) and
+        (s.len == word.len or !std.ascii.isAlphanumeric(s[word.len]));
+}
+
+test "percentages preserve remainder and arithmetic precedence" {
+    const t = std.testing;
+    const cases = .{
+        .{ "20% of 50", 10 },        .{ "20 % OF 50", 10 },
+        .{ "50 + 10%", 55 },         .{ "50 - 10%", 45 },
+        .{ "200 * 15%", 30 },        .{ "15% * 200", 30 },
+        .{ "60 / 15%", 400 },        .{ "(50 + 50) + 10%", 110 },
+        .{ "10% + 5", 5.1 },         .{ "1 + 50% of 10%", 1.05 },
+        .{ "2^3% + 1", 1.08 },       .{ "7 % 3", 1 },
+        .{ "7%3", 1 },               .{ "10 % (3)", 1 },
+        .{ "100 + 10% * 2", 100.2 },
+    };
+    inline for (cases) |case| try t.expectApproxEqAbs(@as(f64, case[1]), eval(case[0]).?, 1e-12);
+    for ([_][]const u8{ "10%", "100 %", "3 of 4", "20% of", "20% off", "2 + 10%%" }) |q| {
+        try t.expectEqual(@as(?f64, null), eval(q));
+    }
+    try t.expectEqualStrings("50 + 10%", trimOps("50 + 10% * "));
 }

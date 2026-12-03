@@ -257,6 +257,41 @@ test "math being typed asks Google nothing while its card shows" {
     try std.testing.expectEqualStrings("2 + 3 is", web.asked[0..web.asked_len]);
 }
 
+test "taken answers continue without leaking queries or changing on a refill" {
+    const expect = std.testing;
+    var web: Web = .{};
+    var rig: Rig = undefined;
+    rig.init(expect.allocator);
+    defer rig.deinit();
+    try rig.mount(.{ .host = web.host() });
+    const s = &rig.s;
+    const t = &rig.t;
+    retype(t, "50 + 10%");
+    try expect.expectEqualStrings("55", s.res.copy);
+    press(t, &.{.{ .command = .insert_newline }});
+    retype(t, "* 2");
+    try expect.expectEqualStrings("110", s.res.copy);
+    press(t, &.{.{ .command = .insert_newline }});
+    s.query.invalidate();
+    t.frame();
+    try expect.expectEqualStrings("110", s.res.copy);
+    retype(t, "ans / 2");
+    try expect.expectEqualStrings("55", s.res.copy);
+    try expect.expect(t.shortcut(.{ .key = ui.Shortcut.tab }));
+    try expect.expectEqualStrings("55", s.query.text());
+    try expect.expectEqual(@as(usize, 0), web.asked_len);
+    retype(t, "5 ft 3 in to cm");
+    press(t, &.{.{ .command = .insert_newline }});
+    retype(t, "to m");
+    try expect.expectEqualStrings("1.6002", s.res.copy);
+    try expect.expectEqual(@as(usize, 0), web.asked_len);
+    // A negative number with its own math is not subtraction from the last answer.
+    retype(t, "-2 * 2");
+    try expect.expectEqualStrings("-4", s.res.copy);
+    retype(t, "55");
+    try expect.expect(s.res.first().?.kind != .calc);
+}
+
 test "a long paste is cut to the longest query, on a character boundary, a whole path is not" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
