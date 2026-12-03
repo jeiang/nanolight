@@ -617,12 +617,14 @@ fn copyAnswer(s: *Nanolight, c: *ui.Context, _: Row) void {
 
 fn openApp(s: *Nanolight, _: *ui.Context, r: Row) void {
     const path = s.index.apps.items[r.item].path;
+    s.tally.teach(s.index.gpa, s.query.words(), path);
     s.opened(path);
     go(s, .{ .app = path });
 }
 
 fn openScript(s: *Nanolight, _: *ui.Context, r: Row) void {
     const x = s.scriptList()[r.item];
+    s.tally.teach(s.index.gpa, s.query.words(), x.key);
     s.opened(x.key);
     go(s, .{ .script = if (x.file == null) .folder else .{ .command = r.item } });
 }

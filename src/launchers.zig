@@ -9,6 +9,8 @@ const sc = @import("script_commands.zig");
 const launch_counts = @import("launch_counts.zig");
 const prefs = @import("prefs.zig");
 const search = @import("search.zig");
+const Learning = @import("learn.zig").Learning;
+const clock = @import("clock.zig");
 const Counts = launch_counts.Counts;
 const Launch = @import("settings.zig").Launch;
 
@@ -26,6 +28,8 @@ pub const Launchers = struct {
     apps: *const apps.Index,
     scripts: []const sc.Script = &.{},
     counts: *const Counts,
+    learning: ?*const Learning = null,
+    now: i64 = 0,
 
     pub fn name(l: Launchers, it: Item) []const u8 {
         return switch (it) {
@@ -114,13 +118,21 @@ pub const Launchers = struct {
     /// `at` says which each is.
     pub fn rank(l: Launchers, query: []const u8, out: []search.Ranked) usize {
         var top: search.Top = .init(out);
+        const chosen = if (l.learning) |learn| learn.chosen(query) else null;
+        const exact = l.findName(query) != null;
         var it = l.iterator();
         while (it.next()) |x| {
             var scored = switch (x) {
                 .app => |i| apps.score(query, l.apps.apps.items[i]),
                 .script => |i| search.score(query, l.scripts[i].title),
             } orelse continue;
-            scored.score += search.lift(l.count(x));
+            scored.score += if (l.learning) |learn|
+                learn.boost(l.key(x), l.count(x), l.now)
+            else
+                search.lift(l.count(x));
+            if (!exact) if (chosen) |path| {
+                if (std.mem.eql(u8, path, l.key(x))) scored.score += @import("learn.zig").learned;
+            };
             top.offer(.{ .index = l.flat(x), .match = scored });
         }
         return top.n;
@@ -130,18 +142,17 @@ pub const Launchers = struct {
     /// `starters` (names) there are.
     pub fn suggestions(l: Launchers, starters: []const []const u8, out: []Item) usize {
         var n: usize = 0;
-        // Most opened first: a few passes from the highest count down.
-        var best: u16 = std.math.maxInt(u16);
+        var best: i64 = std.math.maxInt(i64);
         while (n < out.len) {
-            var next: u16 = 0;
+            var next: i64 = 0;
             var it = l.iterator();
             while (it.next()) |x| {
-                const c = l.count(x);
+                const c = l.popularity(x);
                 if (c < best and c > next) next = c;
             }
             if (next == 0) break;
             it = l.iterator();
-            while (it.next()) |x| if (l.count(x) == next and n < out.len) {
+            while (it.next()) |x| if (l.popularity(x) == next and n < out.len) {
                 out[n] = x;
                 n += 1;
             };
@@ -158,6 +169,10 @@ pub const Launchers = struct {
             }
         }
         return n;
+    }
+
+    fn popularity(l: Launchers, x: Item) i64 {
+        return if (l.learning) |learn| learn.warm(l.key(x), l.count(x), l.now) else l.count(x);
     }
 
     /// Every one opened, as a synced record lists them, in name order.
@@ -178,6 +193,7 @@ pub const Launchers = struct {
 /// `nanolight.launches`.
 pub const Tally = struct {
     counts: Counts = .{},
+    learning: Learning = .{},
     /// Null in tests: the counts last the run.
     kv: ?nanoui.kv.Store = null,
     /// Told after each opening is counted: sync sends it (account_live.zig).
@@ -191,19 +207,32 @@ pub const Tally = struct {
 
     pub fn deinit(t: *Tally, gpa: std.mem.Allocator) void {
         t.counts.deinit(gpa);
+        t.learning.deinit(gpa);
         t.* = undefined;
     }
 
     /// The counts kept, into an empty table.
     pub fn load(t: *Tally, gpa: std.mem.Allocator) void {
         const kv = t.kv orelse return;
-        const text = prefs.text(kv, gpa, .launches) orelse return;
-        defer gpa.free(text);
-        t.counts.parse(gpa, text);
+        if (prefs.text(kv, gpa, .launches)) |text| {
+            defer gpa.free(text);
+            t.counts.parse(gpa, text);
+        }
+        const now = clock.now();
+        if (prefs.text(kv, gpa, .learning)) |text| {
+            defer gpa.free(text);
+            t.learning.parse(gpa, text, now);
+        }
+        for (t.counts.map.keys(), t.counts.map.values()) |path, count|
+            t.learning.seed(gpa, path, count, now);
+        t.saveLearning(gpa);
     }
 
     /// Counts an opening of `key`, keeps it, and says so (`counted`).
     pub fn bump(t: *Tally, gpa: std.mem.Allocator, key: []const u8) void {
+        const now = clock.now();
+        t.learning.seed(gpa, key, t.counts.of(key), now);
+        t.learning.opened(gpa, key, now);
         t.counts.bump(gpa, key);
         t.save(gpa);
         if (t.counted) |c| c.func(c.ctx);
@@ -212,6 +241,7 @@ pub const Tally = struct {
     /// `key`'s count, at least `count` (another machine's); kept by `save`.
     pub fn raise(t: *Tally, gpa: std.mem.Allocator, key: []const u8, count: u16) void {
         t.counts.raise(gpa, key, count);
+        t.learning.seed(gpa, key, count, clock.now());
     }
 
     /// Every count kept, the `launch_counts.max` most opened. A failure is
@@ -221,6 +251,19 @@ pub const Tally = struct {
         const text = t.counts.encode(gpa) orelse return;
         defer gpa.free(text);
         prefs.keepText(kv, .launches, text);
+        t.saveLearning(gpa);
+    }
+
+    pub fn teach(t: *Tally, gpa: std.mem.Allocator, query: []const u8, path: []const u8) void {
+        t.learning.teach(gpa, query, path);
+        t.saveLearning(gpa);
+    }
+
+    fn saveLearning(t: *const Tally, gpa: std.mem.Allocator) void {
+        const kv = t.kv orelse return;
+        const text = t.learning.encode(gpa) orelse return;
+        defer gpa.free(text);
+        prefs.keepText(kv, .learning, text);
     }
 
     /// Older rows kept an app's count by its name: its key keeps it now.

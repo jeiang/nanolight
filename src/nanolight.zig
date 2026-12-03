@@ -64,6 +64,7 @@ pub const Nanolight = struct {
     /// How often each app, script command, pane, system command and file
     /// was opened, and where it is kept.
     tally: launchers.Tally = .{},
+    rank_at: i64 = 0,
     query: Query = .{},
     last: ?@import("answer_memory.zig").Last = null,
     base: ?@import("answer_memory.zig").Last = null,
@@ -131,7 +132,13 @@ pub const Nanolight = struct {
 
     /// The apps and script commands, and how often each was opened.
     pub fn launchable(s: *const Nanolight) launchers.Launchers {
-        return .{ .apps = s.index, .scripts = s.scriptList(), .counts = &s.tally.counts };
+        return .{
+            .apps = s.index,
+            .scripts = s.scriptList(),
+            .counts = &s.tally.counts,
+            .learning = &s.tally.learning,
+            .now = s.rank_at,
+        };
     }
 
     pub fn scriptList(s: *const Nanolight) []script_commands.Script {
@@ -205,6 +212,7 @@ pub const Nanolight = struct {
     /// was left, less the screens that last only while it is up
     /// (screen.zig). The query selected, the keys its own.
     pub fn show(s: *Nanolight, now: i64) bool {
+        s.rank_at = now;
         const why = s.away.shown(now);
         if (why == .popped) {
             s.query.clear();
