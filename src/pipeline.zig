@@ -61,8 +61,8 @@ fn findFiles(s: *Nanolight) void {
     const q = s.query.words();
     var buf: [@import("answer_memory.zig").text_max]u8 = undefined;
     if (platform.files and s.files_on and s.query.hash() != s.carried and
-        (paths.isPath(q) or (spotlight.eligible(q) and
-            results.math(q, s.ratesTable(), s.base, &buf) == null)))
+        (paths.isPath(q) or spotlight.eligible(q)) and
+        results.math(q, s.ratesTable(), s.base, &buf) == null)
     {
         s.found.filter(q);
         if (s.host.files) |ask| ask.func(ask.ctx, q);
