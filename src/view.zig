@@ -379,11 +379,8 @@ fn footer(s: *Nanolight, c: *ui.Context, p: Palette) void {
     ui.textf(
         c,
         p.caption(),
-        "{s} · {d} apps",
-        .{
-            if (s.note.len > 0) s.note else app_name,
-            s.index.apps.items.len + s.scriptList().len,
-        },
+        "{s}",
+        .{if (s.note.len > 0) s.note else app_name},
     );
     ui.spacer(c);
     {

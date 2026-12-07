@@ -7,7 +7,6 @@
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
-const motion = ui.motion;
 const key_choice = @import("keys.zig");
 const shortcut = @import("shortcut.zig");
 const SettingsHost = @import("settings_host.zig").SettingsHost;
@@ -247,11 +246,7 @@ pub const Settings = struct {
         if (s.ret.once(c)) s.activate(h, rows[s.sel]);
         s.keys(c, h, rows);
         ui.key(c, "settings");
-        const f = motion.frame(
-            c,
-            .{ .initial = .{ .opacity = 0, .x = 14 }, .transition = .{ .spring = chrome.spring } },
-        );
-        const page = ui.div(c).column().wFull().grow().motion(f);
+        const page = ui.div(c).column().wFull().grow();
         defer page.end();
         s.head(c, h, p, rows);
         s.body(c, h, p, rows, shownParts(clip));
@@ -267,9 +262,6 @@ pub const Settings = struct {
     ) void {
         const bar = ui.div(c).row().wFull().h(chrome.header_h).px(16).gap(10).itemsCenter();
         defer bar.end();
-        const badge = ui.div(c).size(28, 28).rounded(8).center().bg(p.tile);
-        ui.icon(c, "gearshape", .{ .size = 15, .weight = .medium, .color = p.text });
-        badge.end();
         ui.text(
             c,
             "Settings",
