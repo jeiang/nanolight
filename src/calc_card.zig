@@ -32,7 +32,6 @@ pub fn draw(
             std.mem.trim(u8, query, " ="),
             .{ .size = 20, .weight = .medium, .color = p.text.alpha(0.8), .tabular = true },
         );
-        chip(c, p, "Expression", null);
     }
     {
         const arrow = ui.div(c).size(arrow_side, arrow_side).roundedFull().bg(p.tile).center();
@@ -49,12 +48,11 @@ pub fn draw(
     if (copied) {
         c.animationFrame();
         chip(c, p, "Copied", c.theme.success);
-    } else chip(
-        c,
-        p,
-        if (note.len > 0) note else if (hex.len > 0) c.print("Result · {s}", .{hex}) else "Result",
-        null,
-    );
+    } else if (note.len > 0) {
+        ui.text(c, note, .{ .size = 12, .color = p.sub });
+    } else if (hex.len > 0) {
+        ui.text(c, hex, .{ .size = 12, .color = p.sub, .tabular = true });
+    }
 }
 
 fn chip(c: *ui.Context, p: Palette, str: []const u8, tone: ?ui.Color) void {

@@ -166,11 +166,6 @@ pub const Onboard = struct {
                 "Welcome to " ++ app_name,
                 .{ .size = 22, .weight = .semibold, .color = p.text, .tracking = -0.3 },
             );
-            ui.text(
-                c,
-                "Apps, math and quicklinks — one keystroke away.",
-                .{ .size = 13.5, .color = p.sub },
-            );
         }
         chrome.hairline(c, p);
         const body = ui.div(c).column().wFull().px(28).pt(18).gap(12);

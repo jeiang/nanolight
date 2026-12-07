@@ -173,11 +173,10 @@ pub const providers = std.enums.EnumArray(Kind, Provider).init(.{
         .cap = 1,
     },
     // The footer names the quicklink after it: "Search Google".
-    .quicklink = .{ .section = .web, .action = "Search", .hint = "Go", .symbol = "globe" },
+    .quicklink = .{ .section = .web, .action = "Search", .symbol = "globe" },
     .suggest = .{
         .section = .above,
         .action = "Search Google",
-        .hint = "Go",
         .symbol = "magnifyingglass",
         .identity = .words,
     },
