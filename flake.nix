@@ -39,6 +39,9 @@
     in {
       default = pkgs.mkShellNoCC {
         packages = [source.zig source.zls pkgs.nixd pkgs.alejandra];
+        # Zig reads NIX_CFLAGS_COMPILE as a sign to search Nix paths only,
+        # and then finds no macOS SDK frameworks.
+        shellHook = "unset NIX_CFLAGS_COMPILE NIX_LDFLAGS";
       };
     });
 
