@@ -1,0 +1,416 @@
+/// A Raycast script command run from its row, in the panel: its arguments asked
+/// for first (a form, ⌘↩ runs), then the script started with them and what it
+/// prints shown by its mode: `silent` hides the panel and says the last line in
+/// the footer, `compact` and `inline` show the last line, `fullOutput`
+/// everything, live. ⌘K (Ctrl+O on a PC) lists the actions.
+namespace nl.script_screen
+
+/// A script of this size or larger isn't read, so it isn't run: its header,
+/// which may ask to confirm or for arguments, would go unread.
+const MAX_SCRIPT: u64 = 1048575
+/// The most of its output kept.
+const MAX_OUT: u64 = 256 * 1024
+/// The longest percent-encoded argument handed to a script.
+const MAX_ENCODED: u64 = 2048
+/// An output's lines shown: its last ones.
+const MAX_LINES: u64 = 200
+/// A dropdown's choices shown, as buttons in its row.
+const MAX_OPTIONS: u64 = 4
+
+const ACTION_H: f32 = 38.0
+const FIELD_H: f32 = 32.0
+const FIELD_GAP: f32 = 12.0
+const LINE_H: f32 = 19.0
+
+/// What the app runs, its errors with its output.
+pub struct Program { argv: Vec<str>, cwd: str }
+
+pub struct State {
+    file: str = ""
+    title: str = ""
+    text: str = ""
+    meta: nl.script_commands.Meta = nl.script_commands.Meta {}
+    /// The arguments: what is typed, or picked.
+    fields: Vec<ui.TextField> = []
+    /// None until it has something to show: "Starting…".
+    view: Option<nl.raycast.View> = .None
+    out: str = ""
+    /// It runs on without its screen, which has gone.
+    silent: bool = false
+    actions_open: bool = false
+    act_sel: u64 = 0
+    /// Said in the footer until the next key.
+    note: str = ""
+    note_bad: bool = false
+}
+
+priv fn State.acts(s: State) -> Vec<nl.raycast.Action> {
+    let out: Vec<nl.raycast.Action> = []
+    if s.view is .Some(v) {
+        for a in v.actions() { out.push(a) }
+    }
+    out
+}
+
+// ----- running it -----
+
+pub fn start(mut p: nl.panel.Panel, file: str, title: str) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    p.asks.push(.StopScript)
+    p.open(.Script)
+    let fields: Vec<ui.TextField> = Vec.from_fn<ui.TextField>(nl.raycast.MAX_ARGS, { _ => ui.TextField {} })
+    p.script = State { file: file.clone(), title: title.clone(), fields }
+    let read = try { std.sys.Fs.read_regular_bounded(file, MAX_SCRIPT)? } catch {
+        e => {
+            std.Log.warn("$file: ${e.kind.message()}")
+            return refuse(mut p, "Couldn't read the script.")
+        }
+    }
+    p.script.text = std.text.from_utf8_lossy(read)
+    p.script.meta = nl.script_commands.parse(p.script.text) ?? nl.script_commands.Meta { title: title.clone() }
+    if asks_first(p.script.meta) { ask(mut p) } else { run(mut p) }
+}
+
+/// It asks before it runs: for its arguments, or to confirm.
+priv fn asks_first(m: nl.script_commands.Meta) -> bool { m.confirm || m.args.any({ a => a is .Some(_) }) }
+
+/// The arguments' form or, with none, "Run X?".
+priv fn ask(mut p: nl.panel.Panel) {
+    let s = move p.script
+    let title = s.title.clone()
+    let fields: Vec<nl.raycast.Field> = []
+    for slot in 0..s.meta.args.len() {
+        let .Some(a) = s.meta.args[slot] else { continue }
+        // A dropdown starts on its first choice.
+        if a.kind == .Dropdown && s.fields[slot].value.is_empty() && !a.data.is_empty() {
+            let first = a.data[0].value.clone()
+            s.fields[slot].set(first)
+        }
+        fields.push(nl.raycast.Field {
+            slot,
+            kind: a.kind,
+            title: if a.placeholder.is_empty() { "Argument" } else { a.placeholder.clone() },
+            placeholder: if a.optional { "Optional" } else { "" },
+            options: a.data.clone(),
+        })
+    }
+    s.view = .Some(if fields.is_empty() {
+        .Detail { title, body: .Text("# Run ${s.title}?\n${s.meta.description}"), actions: [.Run] }
+    } else {
+        .Form { title, fields, actions: [.Run] }
+    })
+    p.script = move s
+}
+
+priv fn run(mut p: nl.panel.Panel) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    p.script.out = ""
+    p.script.actions_open = false
+    let argv = nl.script_commands.command(p.script.text, p.script.file, nl.platform.windows())
+    for slot in 0..p.script.meta.args.len() {
+        let .Some(a) = p.script.meta.args[slot] else { continue }
+        let value = p.script.fields[slot].value.clone()
+        if value.is_empty() && !a.optional { return refuse(mut p, "Fill in every argument that isn't optional.") }
+        if a.percent_encoded {
+            let encoded = ""
+            nl.text.percent_encode(mut encoded, value)
+            if encoded.len() > MAX_ENCODED {
+                return refuse(mut p, "An argument is too long (over $MAX_ENCODED bytes once encoded).")
+            }
+            value = encoded
+        }
+        argv.push(value)
+    }
+    let cwd = if p.script.meta.cwd.is_empty() {
+        nl.paths.dirname(p.script.file).to_owned()
+    } else {
+        nl.paths.expand(p.script.meta.cwd, p.home) ?? p.script.meta.cwd.clone()
+    }
+    p.asks.push(.Run(Program { argv, cwd }))
+    if p.script.meta.mode == .Silent {
+        p.script.silent = true
+        p.leave(.Closed)
+        p.asks.push(.Hide)
+    } else {
+        show(mut p, false)
+    }
+}
+
+/// Said in the panel (and its footer), not left at "Starting…".
+priv fn refuse(mut p: nl.panel.Panel, why: str) {
+    if p.script.view is .None {
+        p.script.view = .Some(.Detail { title: p.script.title.clone(), body: .Text("# ${p.script.title}\n$why") })
+    }
+    p.script.note = why.clone()
+    p.script.note_bad = true
+}
+
+/// It could not be started at all.
+pub fn not_started(mut p: nl.panel.Panel) {
+    let why = "The script couldn't be started (is its interpreter installed?)."
+    if p.script.silent { p.note = why } else { refuse(mut p, why) }
+}
+
+/// What it printed so far, as its mode shows it.
+priv fn show(mut p: nl.panel.Panel, done: bool) {
+    let text = nl.text.trim_end(p.script.out, " \r\n").to_owned()
+    let body: nl.raycast.Body = if p.script.meta.mode == .FullOutput {
+        .Output(if text.is_empty() && done { "(no output)" } else { text })
+    } else {
+        let last = last_line(text)
+        .Text("# ${if !last.is_empty() { last } else if done { "Done" } else { "Running…" }}")
+    }
+    let actions: Vec<nl.raycast.Action> = if done { [.Copy, .Again] } else { [] }
+    p.script.view = .Some(.Detail { title: p.script.title.clone(), body, loading: !done, actions })
+}
+
+/// The last line that isn't empty, its spaces trimmed.
+pub fn last_line(text: str) -> str {
+    let t = nl.text.trim_end(text, " \r\n")
+    let from = if (try t.rfind("\n")).ok() is .Some(i) { i + 1 } else { 0 }
+    nl.text.trim(t[from..], " \r").to_owned()
+}
+
+/// Bytes it printed. Past the limit they are dropped, and the screen is left
+/// alone: a script printing forever stops costing frames once it is full.
+pub fn printed(mut p: nl.panel.Panel, bytes: str) {
+    let room = std.u64.saturating_sub(MAX_OUT, p.script.out.len())
+    let kept = nl.text.clip(bytes, room)
+    if kept.is_empty() { return }
+    p.script.out.push(kept)
+    if p.script.meta.mode == .FullOutput && !p.script.silent { show(mut p, false) }
+}
+
+/// It ended, with its exit code; none when a signal ended it.
+pub fn ended(mut p: nl.panel.Panel, code: Option<i32>) {
+    let ok = code == .Some(0)
+    if p.script.silent {
+        p.script.silent = false
+        let last = last_line(p.script.out)
+        p.note = if !last.is_empty() { last } else if ok { p.script.title.clone() } else { "Failed" }
+        return
+    }
+    show(mut p, true)
+    if ok { return }
+    p.script.note = if code is .Some(n) { "Exited with code $n" } else { "Stopped" }
+    p.script.note_bad = true
+}
+
+/// The screen went: a script that shows there ends with it.
+pub fn closed(mut p: nl.panel.Panel) {
+    if p.script.silent { return }
+    p.asks.push(.StopScript)
+    p.script = State {}
+}
+
+// ----- keys -----
+
+pub fn act(mut p: nl.panel.Panel, i: u64) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    let acts = p.script.acts()
+    if i >= acts.len() { return }
+    p.script.actions_open = false
+    match acts[i] {
+        .Run => run(mut p)
+        .Again => if asks_first(p.script.meta) { ask(mut p) } else { run(mut p) }
+        .Copy => {
+            p.asks.push(.CopyText(nl.text.trim_end(p.script.out, "\n").to_owned()))
+            p.script.note = "Copied to the clipboard"
+        }
+    }
+}
+
+pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    p.script.note = ""
+    p.script.note_bad = false
+    let n = p.script.acts().len()
+    let listed = p.script.actions_open && n > 0
+    match k {
+        .Down | .Up => {
+            if listed { p.script.act_sel = (p.script.act_sel + (if k == .Down { 1 } else { n - 1 })) % n }
+        }
+        .Actions => {
+            p.script.actions_open = !p.script.actions_open && n > 0
+            p.script.act_sel = 0
+        }
+        .Enter => act(mut p, if listed { p.script.act_sel } else { 0 })
+        // A form's ⌘↩ submits it, as Raycast's does.
+        .CmdEnter => act(mut p, if p.script.view is .Some(.Form { .. }) { 0 } else { 1 })
+        _ => {}
+    }
+}
+
+pub fn fill(mut p: nl.panel.Panel, slot: u64, change: ui.FieldChange) {
+    let hidden = if p.script.meta.args[slot] is .Some(a) { a.kind == .Password } else { false }
+    let at = if hidden { unmasked(p.script.fields[slot].value, change) } else { change.clone() }
+    let _ = p.script.fields[slot].apply_change(at)
+}
+
+pub fn choose(mut p: nl.panel.Panel, slot: u64, value: str) { p.script.fields[slot].set(value) }
+
+/// A password's field as it is drawn: a dot for each character, the caret
+/// where it is.
+priv fn masked(f: ui.TextField) -> ui.TextField {
+    let out = ui.TextField {}
+    out.set("•".repeat(std.text.char_count(f.value)))
+    out.select(std.text.char_count(f.value[..f.selection.anchor]) * 3, std.text.char_count(f.value[..f.selection.caret]) * 3)
+    out.rev = f.rev
+    out
+}
+
+/// A change made to the dots, as one to `value`.
+priv fn unmasked(value: str, change: ui.FieldChange) -> ui.FieldChange {
+    let out = change.clone()
+    out.selection.anchor = byte_of(value, change.selection.anchor / 3)
+    out.selection.caret = byte_of(value, change.selection.caret / 3)
+    out
+}
+
+/// Where the `n`th character of `s` starts.
+priv fn byte_of(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let left = n
+    while left > 0 && at < s.len() {
+        at += 1
+        while !s.is_char_boundary(at) { at += 1 }
+        left -= 1
+    }
+    at
+}
+
+// ----- how it looks -----
+
+/// As tall as what is shown, no taller.
+pub fn height(s: State) -> f32 {
+    let bars = nl.chrome.HEADER_H + nl.chrome.FOOTER_H + 2.0
+    let .Some(v) = s.view else { return bars + 78.0 }
+    if s.actions_open { return bars + nl.chrome.LIST_PAD * 2.0 + nl.chrome.SECTION_H + v.actions().len().to_f32() * ACTION_H }
+    match v {
+        .Form { fields, .. } => bars + 32.0 + fields.len().to_f32() * (FIELD_H + FIELD_GAP)
+        .Detail { body: .Output(out), .. } => {
+            let lines = std.num.min(out.split("\n").len(), MAX_LINES)
+            std.num.max(bars + 36.0 + lines.to_f32() * LINE_H, 150.0)
+        }
+        .Detail { body: .Text(md), .. } => {
+            // Long paragraphs wrap: about 80 characters a line.
+            let lines = md.split("\n").len() + md.len() / 80
+            std.num.max(bars + 46.0 + lines.to_f32() * 24.0, 150.0)
+        }
+    }
+}
+
+pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let s: view State = p.script
+    let title = if s.view is .Some(x) { x.title().to_owned() } else { s.title.clone() }
+    v.row("head", ui.Box { h: nl.chrome.fixed(nl.chrome.HEADER_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        nl.chrome.back(mut v, c, .Back)
+        nl.chrome.say_cut(mut v, "title", title, nl.chrome.Ink { size: 17.0, face: ui.FACE_SEMIBOLD, color: c.text })
+        if s.view is .Some(.Detail { loading: true, .. }) {
+            nl.chrome.say(mut v, "loading", "Loading…", nl.chrome.Ink { size: 12.0, color: c.sub.scale_alpha(0.7) })
+        }
+    }
+    nl.chrome.hairline(mut v, "line", c)
+    v.col("mid", ui.Box { h: .Fill }) { mut v =>
+        if s.actions_open { return actions(s, c, mut v) }
+        match s.view {
+            .None => nl.view.empty("Starting…", c, mut v)
+            .Some(.Form { fields, .. }) => form(s, fields, c, mut v)
+            .Some(.Detail { body, .. }) => {
+                v.scroll("detail", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(26.0, 18.0) }) { mut v => detail(body, c, mut v) }
+            }
+        }
+    }
+    let acts = s.acts()
+    let keys: Vec<nl.chrome.FootKey> = []
+    if !acts.is_empty() { keys.push(nl.chrome.FootKey { what: acts[0].title(), key: "↩", main: true }) }
+    if acts.len() > 1 { keys.push(nl.chrome.FootKey { what: "Actions", key: if nl.platform.mac() { "⌘K" } else { "Ctrl+O" } }) }
+    nl.chrome.footer(mut v, c, keys) { mut v =>
+        let color = if s.note.is_empty() { c.detail() } else if s.note_bad { c.bad() } else { c.text }
+        nl.chrome.say_cut(mut v, "name", if s.note.is_empty() { s.title } else { s.note }, nl.chrome.Ink { size: 12.0, color })
+    }
+}
+
+priv fn detail(body: nl.raycast.Body, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    match body {
+        // Its lines as printed, monospaced, the last ones.
+        .Output(out) => {
+            let lines = out.split("\n")
+            let from = std.u64.saturating_sub(lines.len(), MAX_LINES)
+            for i in from..lines.len() { line(mut v, i, lines[i], nl.chrome.Ink { size: 12.5, face: ui.FACE_MONO, color: c.text }) }
+        }
+        // Markdown as text: the first line a heading.
+        .Text(md) => {
+            let lines = [l.clone() for l in nl.raycast.plain(md).split("\n") if !l.is_empty()]
+            for i in 0..lines.len() {
+                let ink = if i == 0 {
+                    nl.chrome.Ink { size: 19.0, face: ui.FACE_SEMIBOLD, color: c.text }
+                } else {
+                    nl.chrome.Ink { size: 14.0, color: c.text }
+                }
+                line(mut v, i, lines[i], ink)
+            }
+        }
+    }
+}
+
+/// A line that wraps where it doesn't fit.
+priv fn line(mut v: ui.View<nl.panel.Msg>, i: u64, text: str, ink: nl.chrome.Ink) {
+    let st = v.style(ink.style())
+    v.text_box("line$i", if text.is_empty() { " " } else { text }, .Fill, .Hug, st)
+}
+
+priv fn form(s: State, fields: Vec<nl.raycast.Field>, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.col("form", ui.Box { h: .Fill, gap: FIELD_GAP, pad: ui.Insets.xy(26.0, 16.0) }) { mut v =>
+        for f in fields {
+            v.row_ix(f.slot, ui.Box { h: nl.chrome.fixed(FIELD_H), gap: 14.0, align: .Center }) { mut v =>
+                v.row("label", ui.Box { w: nl.chrome.fixed(130.0) }) { mut v =>
+                    nl.chrome.say_cut(mut v, "text", f.title, nl.chrome.Ink { size: 13.0, face: ui.FACE_MEDIUM, color: c.sub })
+                }
+                let value: view ui.TextField = s.fields[f.slot]
+                if f.kind == .Dropdown { options(f, value.value, c, mut v) } else { text_box(f, value, c, mut v) }
+            }
+        }
+    }
+}
+
+priv fn options(f: nl.raycast.Field, value: str, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    for i in 0..std.num.min(f.options.len(), MAX_OPTIONS) {
+        let o: view nl.script_commands.Choice = f.options[i]
+        let st = v.style(ui.Style { radius: 7.0, bg: .Some(if o.value == value { c.sel } else { c.tile }) })
+        v.row_ix(i, ui.Box { w: .Hug, h: nl.chrome.fixed(26.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+            nl.chrome.say(mut v, "title", o.title, nl.chrome.Ink { size: 12.0, color: c.text })
+        }
+        v.on_click(.Choose { slot: f.slot, value: o.value.clone() })
+    }
+}
+
+priv fn text_box(f: nl.raycast.Field, value: ui.TextField, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let ink = if value.value.is_empty() { c.placeholder() } else { c.text }
+    let st = v.style(ui.Style {
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+        bg: .Some(c.tile),
+        border: .Some(c.rim),
+        border_w: 1.0,
+        font: ui.Font.sized(14.0, 0u8),
+        color: .Some(ink),
+        caret_ink: .Some(c.text),
+    })
+    let shown = if f.kind == .Password { masked(value) } else { value.clone() }
+    let slot = f.slot
+    v.text_field("text", f.placeholder, shown, ui.FieldSpec { h: nl.chrome.fixed(FIELD_H), style: st }, { move change => .Fill { slot, change } })
+}
+
+priv fn actions(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.col("actions", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, nl.chrome.LIST_PAD) }) { mut v =>
+        nl.chrome.section_head(mut v, "head", "Actions", nl.chrome.SECTION_H, c)
+        let acts = s.acts()
+        for i in 0..acts.len() {
+            let on = i == s.act_sel
+            let st = v.style(ui.Style { radius: 9.0, bg: if on { .Some(c.sel) } else { .None } })
+            v.row_ix(i, ui.Box { h: nl.chrome.fixed(ACTION_H), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+                nl.chrome.say(mut v, "title", acts[i].title(), nl.chrome.Ink { face: ui.FACE_MEDIUM, color: c.text })
+                nl.chrome.spread(mut v, "gap")
+                if i < 2 { nl.chrome.cap(mut v, "key", if i == 0 { "↩" } else { "${nl.platform.modifier()}↩" }, c) }
+            }
+            v.on_click(.Pick(i))
+        }
+    }
+}

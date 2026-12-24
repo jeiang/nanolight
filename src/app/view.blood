@@ -1,0 +1,325 @@
+/// How the panel looks: the query, then what it finds in sections, then a
+/// footer naming what Return does; or the screen up in the rows' place.
+/// Nothing moves while nothing happens: frames come from keys.
+namespace nl.view
+
+pub const FIELD: str = "field"
+
+/// How fast the highlight slides between rows.
+const SLIDE: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 0.24, bounce: 0.0 },
+    exit: ui.motion.Spring { duration: 0.24, bounce: 0.0 },
+}
+
+pub fn draw(p: nl.panel.Panel, mut v: ui.View<nl.panel.Msg>) {
+    let c = nl.palette.of(p.dark, p.theme)
+    let st = v.style(ui.Style {
+        radius: nl.chrome.RADIUS,
+        bg: .Some(c.fill),
+        border: .Some(c.hair),
+        border_w: 1.0,
+        clip_children: true,
+    })
+    v.col("panel", ui.Box { h: .Fill, style: st }) { mut v =>
+        keys(p, mut v)
+        match p.screen {
+            .Rows | .Page { .. } => launcher(p, c, mut v)
+            .Settings => nl.settings_screen.draw(p, c, mut v)
+            .Clipboard => nl.clipboard_screen.draw(p, c, mut v)
+            .Script => nl.script_screen.draw(p, c, mut v)
+            .Welcome => nl.welcome_screen.draw(p, c, mut v)
+        }
+    }
+}
+
+/// The keys the screen up takes before a field sees them.
+priv fn keys(p: nl.panel.Panel, mut v: ui.View<nl.panel.Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Escape, none, .Key(.Escape))
+    v.key(.Enter, cmd, .Key(.CmdEnter))
+    if p.screen is .Page { .. } { return }
+    v.key(.Up, none, .Key(.Up))
+    v.key(.Down, none, .Key(.Down))
+    // ^N ^P ^J ^K, as in a terminal; ui names a PC's Ctrl `cmd`.
+    let ctrl = if nl.platform.mac() { ui.Mods { ctrl: true } } else { cmd }
+    v.key(.Char { ch: 'n' }, ctrl, .Key(.Down))
+    v.key(.Char { ch: 'j' }, ctrl, .Key(.Down))
+    v.key(.Char { ch: 'p' }, ctrl, .Key(.Up))
+    v.key(.Char { ch: 'k' }, ctrl, .Key(.Up))
+    v.key(.Enter, none, .Key(.Enter))
+    match p.screen {
+        .Rows => {
+            v.key(.Char { ch: ',' }, cmd, .Key(.Settings))
+            v.key(.Tab, none, .Key(.Tab))
+            let caret = p.query.selection
+            let at_end = caret.caret == p.query.value.len() && caret.anchor == caret.caret && p.query.marked_line.is_empty()
+            if at_end && p.completes() { v.key(.Right, none, .Key(.Right)) }
+            number_keys(p.res.rows.len(), mut v)
+        }
+        .Settings => {
+            v.key(.Left, none, .Key(.Left))
+            v.key(.Right, none, .Key(.Right))
+            v.key(.Space, none, .Key(.Space))
+        }
+        .Clipboard => {
+            v.key(.Backspace, cmd, .Key(.Delete))
+            v.key(.Char { ch: 'd' }, cmd, .Key(.Delete))
+        }
+        .Script => { v.key(.Char { ch: if nl.platform.mac() { 'k' } else { 'o' } }, cmd, .Key(.Actions)) }
+        .Welcome => {
+            v.key(.Left, none, .Key(.Left))
+            v.key(.Right, none, .Key(.Right))
+            number_keys(3, mut v)
+        }
+        .Page { .. } => {}
+    }
+}
+
+priv fn number_keys(n: u64, mut v: ui.View<nl.panel.Msg>) {
+    for i in 0..std.num.min(n, nl.chrome.NUMBER_KEYS) {
+        v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { cmd: true }, .Key(.Number(i)))
+    }
+}
+
+/// The panel's own field: the query, or what Clipboard History is searched
+/// for. `more` is what the text is the start of, drawn faintly after it.
+pub fn field(p: nl.panel.Panel, c: nl.palette.Palette, size: f32, hint: str, more: str, mut v: ui.View<nl.panel.Msg>) {
+    let font = ui.Font.sized(size, 0u8)
+    let empty = p.query.value.is_empty()
+    let st = v.style(ui.Style {
+        font,
+        color: .Some(if empty { c.placeholder() } else { c.text }),
+        caret_ink: .Some(c.text),
+        pad: ui.Insets.zero(),
+        bg: .Some(ui.Color.clear()),
+    })
+    let h = nl.chrome.fixed(size * 1.6)
+    v.stack("search", ui.Box { h, align: .Center }) { mut v =>
+        if !more.is_empty() && !empty {
+            let faint = v.style(ui.Style { font, color: .Some(c.placeholder().scale_alpha(0.7)) })
+            let typed = v.measure_text(p.query.value, font)
+            v.row("more", ui.Box { h, align: .Center, pad: ui.Insets { left: typed, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("text", more, .Fill, h, faint)
+            }
+        }
+        v.text_field(FIELD, hint, p.query, ui.FieldSpec { h, style: st }, { move change => .Edit(change) })
+    }
+}
+
+/// Said where there is nothing to list.
+pub fn empty(said: str, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        nl.chrome.say(mut v, "text", said, nl.chrome.Ink { size: 13.0, color: c.detail() })
+    }
+}
+
+priv fn launcher(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.row("head", ui.Box { h: nl.chrome.fixed(nl.chrome.HEADER_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        nl.chrome.symbol(mut v, "glyph", p.theme.glyph(), 22.0, 19.0, 1u8, p.theme.hue(c.dark) ?? c.sub)
+        field(p, c, p.theme.field_size(), "Search apps, do math, search the web…", p.completion(), mut v)
+    }
+    if p.screen is .Page { .. } {
+        // Under the page, until it draws.
+        nl.chrome.hairline(mut v, "line", c)
+        empty("Searching Google…", c, mut v)
+    } else {
+        if !p.res.rows.is_empty() {
+            nl.chrome.hairline(mut v, "line", c)
+            rows(p, c, mut v)
+        }
+        v.spacer("room", .Fill, .Fill)
+    }
+    let keys = foot_keys(p)
+    nl.chrome.footer(mut v, c, keys) { mut v =>
+        nl.chrome.caption(mut v, c, if p.note.is_empty() { nl.chrome.APP_NAME } else { p.note })
+        gear(c, mut v)
+    }
+}
+
+priv fn gear(c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(c.sel) })
+    v.row("gear", ui.Box { w: nl.chrome.fixed(26.0), h: nl.chrome.fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        nl.chrome.symbol(mut v, "symbol", "gearshape", 26.0, 13.0, 1u8, c.sub)
+    }
+    v.on_click(.Settings)
+}
+
+priv fn foot_keys(p: nl.panel.Panel) -> Vec<nl.chrome.FootKey> {
+    let close = nl.chrome.close_key()
+    if p.screen is .Page { .. } {
+        return [nl.chrome.FootKey { what: "Open in Browser", key: "${nl.platform.modifier()}↩", main: true }, close]
+    }
+    if p.res.rows.is_empty() { return [close] }
+    let r: view nl.results.Row = p.res.rows[p.res.actionable(p.sel)]
+    let action = r.kind.action()
+    if r.kind == .Quicklink { action = "$action ${p.links()[r.item].name}" }
+    let main = nl.chrome.FootKey { what: action, key: "↩", main: true }
+    if r.kind != .Calc { return [main, close] }
+    if p.res.taken is .None { return [close] }
+    [nl.chrome.FootKey { what: "Continue", key: "⇥", main: true }, main, close]
+}
+
+// ----- the rows -----
+
+priv fn rows(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let n = p.res.rows.len()
+    // Where the selected row is, so the highlight can slide to it. In a new
+    // list it is there at once.
+    let y: f32 = nl.chrome.LIST_PAD
+    let sel_y = y
+    let sel_h = nl.chrome.ROW_H
+    let heads: Vec<Option<str>> = []
+    for i in 0..n {
+        let head = p.res.section(i)
+        if head is .Some(_) { y += nl.chrome.SECTION_H }
+        let h = nl.panel.row_height(p.res.rows[i].kind)
+        if i == p.sel {
+            sel_y = y
+            sel_h = h
+        }
+        y += h
+        heads.push(head)
+    }
+    let at = v.spring("y${p.list_gen}", sel_y, SLIDE)
+    let tall = v.spring("h${p.list_gen}", sel_h, SLIDE)
+    v.col("list", ui.Box { pad: ui.Insets.all(nl.chrome.LIST_PAD) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: nl.chrome.LIST_PAD, y: at, w: nl.chrome.WIDTH - nl.chrome.LIST_PAD * 2.0, h: tall },
+            fill: c.sel,
+            radius: 10.0,
+            border_w: 1.0,
+            border_color: c.rim,
+        })
+        for i in 0..n {
+            if heads[i] is .Some(name) { nl.chrome.section_head(mut v, "head$i", name, nl.chrome.SECTION_H, c) }
+            row(p, i, c, mut v)
+        }
+    }
+}
+
+priv fn row(p: nl.panel.Panel, i: u64, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let r: view nl.results.Row = p.res.rows[i]
+    let on = i == p.sel
+    v.row_ix(i, ui.Box { h: nl.chrome.fixed(nl.panel.row_height(r.kind)), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.describe((if on { ui.SELECTED } else { 0u8 }) | ui.SELECTABLE, r.kind.action())
+        if r.kind == .Calc { return card(p, c, mut v) }
+        picture(p, r, c, mut v)
+        body(p, r, c, mut v)
+        if on {
+            nl.chrome.say(mut v, "hint", r.kind.hint(), nl.chrome.Ink { size: 12.0, face: ui.FACE_MEDIUM, color: c.sub })
+            nl.chrome.cap(mut v, "return", "↩", c)
+        } else if i < nl.chrome.NUMBER_KEYS {
+            let ink = nl.chrome.Ink { size: 12.0, face: ui.FACE_MEDIUM, color: c.hint() }
+            nl.chrome.say(mut v, "number", "${nl.platform.modifier()}${i + 1}", ink)
+        }
+    }
+    v.on_click(.Pick(i))
+}
+
+priv fn picture(p: nl.panel.Panel, r: nl.results.Row, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    match r.kind {
+        .App => nl.chrome.file_icon(mut v, p.index.apps[r.item].path)
+        .File => nl.chrome.file_icon(mut v, p.found.entries[r.item].path)
+        .Pane => nl.chrome.file_icon(mut v, nl.settings_panes.APP)
+        .Script => {
+            let icon = if p.index.scripts[r.item].file is .None { "folder" } else { r.kind.symbol() }
+            nl.chrome.tile(mut v, c, icon)
+        }
+        _ => nl.chrome.tile(mut v, c, r.kind.symbol())
+    }
+}
+
+/// Its name and what it is, after its picture.
+priv fn body(p: nl.panel.Panel, r: nl.results.Row, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    match r.kind {
+        .App => {
+            let a: view nl.launchers.App = p.index.apps[r.item]
+            named(a.name, r.found.hits, a.folder, c, mut v)
+        }
+        .Script => {
+            let x: view nl.launchers.Script = p.index.scripts[r.item]
+            named(x.title, r.found.hits, x.package, c, mut v)
+        }
+        .File => {
+            let e: view nl.files.Entry = p.found.entries[r.item]
+            named(e.name(), r.found.hits, nl.paths.parent(e.path, p.home), c, mut v)
+            let what = if e.folder { "Folder" } else { "File" }
+            nl.chrome.say(mut v, "kind", what, nl.chrome.Ink { size: 11.5, color: c.sub })
+        }
+        .Pane => named(p.panes[r.item].name, r.found.hits, "System Settings", c, mut v)
+        .Command => named(p.commands[r.item].name, r.found.hits, "System Command", c, mut v)
+        .Settings => named("${nl.chrome.APP_NAME} Settings", [], "Shortcut, sync, updates", c, mut v)
+        .Clipboard => named(nl.results.CLIPBOARD_TITLE, [], "Text, images and files you copied", c, mut v)
+        .Quicklink => {
+            let q = p.links()[r.item].clone()
+            let ink = nl.chrome.Ink { face: ui.FACE_MEDIUM, color: c.text }
+            nl.chrome.say(mut v, "name", "Search ${q.name} for “${nl.text.clip(p.res.argument(p.words()), 60)}”", ink)
+            nl.chrome.say_cut(mut v, "detail", nl.web.host(q.url), nl.chrome.Ink { size: 12.0, color: c.detail() })
+        }
+        // As a search box shows it: the words typed plain, what it adds stronger.
+        .Suggest => {
+            let said: view str = p.completions[r.item]
+            let words = p.words()
+            let goes_on = !words.is_empty() && nl.text.starts_with_fold(said, words)
+            let typed = if goes_on { words.len() } else { 0 }
+            let from: Vec<u64> = Vec.from_fn<u64>(said.len() - typed, { i => typed + i })
+            runs(said, if goes_on { from } else { [] }, 0.72, c, mut v)
+            nl.chrome.spread(mut v, "gap")
+        }
+        .Calc => {}
+    }
+}
+
+/// A row's name, its matched letters stronger, and what it is.
+priv fn named(name: str, hits: Vec<u64>, detail: str, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    runs(name, hits, 0.82, c, mut v)
+    nl.chrome.say_cut(mut v, "detail", detail, nl.chrome.Ink { size: 12.0, color: c.detail() })
+}
+
+/// `text` in one line, the bytes in `hits` full strength and heavier.
+priv fn runs(text: str, hits: Vec<u64>, plain: f32, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.row("name", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        let from: u64 = 0
+        while from < text.len() {
+            let lit = hits.contains(from)
+            let to = from + 1
+            while to < text.len() && (hits.contains(to) == lit || !text.is_char_boundary(to)) { to += 1 }
+            let ink = if lit {
+                nl.chrome.Ink { face: ui.FACE_SEMIBOLD, color: c.text }
+            } else {
+                nl.chrome.Ink { face: ui.FACE_MEDIUM, color: c.text.scale_alpha(plain) }
+            }
+            nl.chrome.say(mut v, "run$from", text[from..to], ink)
+            from = to
+        }
+    }
+}
+
+/// The math row: the expression, an arrow, the answer over a small label,
+/// which says Copied once it is, and names a conversion's rate.
+priv fn card(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let asked = if p.res.expr.is_empty() { p.words().to_owned() } else { p.res.expr.clone() }
+    let half = ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }
+    v.col("asked", half) { mut v =>
+        let ink = nl.chrome.Ink { size: 20.0, face: ui.FACE_MEDIUM, color: c.text.scale_alpha(0.8) }
+        nl.chrome.say(mut v, "text", nl.text.trim(asked, " =").to_owned(), ink)
+    }
+    let round = v.style(ui.Style { corners: .Circle, bg: .Some(c.tile) })
+    v.row("arrow", ui.Box { w: nl.chrome.fixed(32.0), h: nl.chrome.fixed(32.0), align: .Center, justify: .Center, style: round }) { mut v =>
+        nl.chrome.symbol(mut v, "symbol", "arrow.right", 32.0, 13.0, 2u8, c.sub)
+    }
+    v.col("answer", half) { mut v =>
+        nl.chrome.say(mut v, "text", p.res.answer, nl.chrome.Ink { size: 28.0, face: ui.FACE_SEMIBOLD, color: c.text })
+        let label = if !p.res.note.is_empty() { p.res.note } else { p.res.hex }
+        if p.copied {
+            let st = v.style(ui.Style { radius: 6.0, bg: .Some(c.ok().scale_alpha(0.16)) })
+            v.row("copied", ui.Box { w: .Hug, h: nl.chrome.fixed(20.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                nl.chrome.symbol(mut v, "tick", "checkmark", 12.0, 10.0, 3u8, c.ok())
+                nl.chrome.say(mut v, "text", "Copied", nl.chrome.Ink { size: 11.0, face: ui.FACE_MEDIUM, color: c.ok() })
+            }
+        } else if !label.is_empty() {
+            nl.chrome.say(mut v, "label", label, nl.chrome.Ink { size: 12.0, color: c.sub })
+        }
+    }
+}

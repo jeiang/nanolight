@@ -1,0 +1,81 @@
+/// File search by name through Spotlight's index (the Mac's alone): what
+/// `mdfind` is asked, in tiers, exact names first, and what is left out of its
+/// answer.
+namespace nl.spotlight
+
+/// The longest query Spotlight is asked.
+const QUERY_MAX: u64 = 256
+
+/// A query worth asking Spotlight: a name, not a path, with no control bytes.
+pub fn eligible(q: str) -> bool {
+    if q.len() < 2 || q.len() > QUERY_MAX || nl.paths.is_path(q) { return false }
+    for i in 0..q.len() {
+        if q.byte(i) < 0x20 || q.byte(i) == 0x7f { return false }
+    }
+    true
+}
+
+/// Folders left out of every search, wherever they are: dependencies,
+/// repositories, build output and caches, the Trash.
+const EXCLUDED: [str; 8] = [
+    "node_modules", ".git", "Library/Caches", ".cache", ".Trash", ".zig-cache", "zig-cache", "zig-out",
+]
+
+/// Whether `path` is left out: in ~/Library, in one of `EXCLUDED`, or in one
+/// the user listed in `extra` (lines: a path, or a folder name).
+pub fn excluded(path: str, extra: str, home: str) -> bool {
+    if !home.is_empty() && nl.paths.within(path, "$home/Library") { return true }
+    for part in EXCLUDED {
+        if nl.paths.has_component(path, part) { return true }
+    }
+    for line in extra.split("\n") {
+        let .Some(p) = nl.paths.expand(nl.text.trim(line, " \r\t").to_owned(), home) else { continue }
+        if p.is_empty() { continue }
+        let out = if p.starts_with("/") {
+            nl.paths.within(path, nl.text.trim_end(p, "/"))
+        } else {
+            nl.paths.has_component(path, p)
+        }
+        if out { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub enum Tier { Exact, Prefix, Word, Subsequence }
+
+pub const TIERS: [Tier; 4] = [.Exact, .Prefix, .Word, .Subsequence]
+
+/// A literal query, blind to case and diacritics; an argument, never shell text.
+pub fn predicate(query: str, tier: Tier) -> str {
+    let out = "kMDItemFSName == \""
+    match tier {
+        .Exact | .Prefix => {}
+        .Word => out.push("* ")
+        .Subsequence => out.push("*")
+    }
+    for c in query.chars() {
+        if c == '"' || c == '*' || c == '\\' || c == '?' { out.push("\\") }
+        out.push_scalar(c)
+        if tier == .Subsequence { out.push("*") }
+    }
+    if tier == .Prefix || tier == .Word { out.push("*") }
+    out.push("\"cd")
+    out
+}
+
+test "a query is quoted for Spotlight, tier by tier" {
+    assert predicate("no\"te*", .Exact) == "kMDItemFSName == \"no\\\"te\\*\"cd"
+    assert predicate("note", .Prefix) == "kMDItemFSName == \"note*\"cd"
+    assert predicate("note", .Word) == "kMDItemFSName == \"* note*\"cd"
+    assert predicate("né?", .Subsequence) == "kMDItemFSName == \"*n*é*\\?*\"cd"
+}
+
+test "only names are asked for, and noisy folders are left out" {
+    assert eligible("ab") && eligible("é") && !eligible("a") && !eligible("~/x") && !eligible("a\tb")
+    assert !eligible("a".repeat(QUERY_MAX + 1))
+    let home = "/Users/me"
+    assert excluded("/Users/me/Library/x", "", home) && excluded("/p/node_modules/a.js", "", home)
+    assert excluded("/p/build/a", "build", home) && excluded("/Users/me/big/a", "~/big/\n", home)
+    assert !excluded("/Users/me/notes.txt", "\n big\n", home) && !excluded("/Libraryx", "", "")
+}

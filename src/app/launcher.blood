@@ -1,0 +1,491 @@
+/// The rows screen: the query's rows, built once each time it changes, then
+/// filled again as what was asked for lands (Google's completions, files, the
+/// rates), the selection held on its row; and what Return, Tab and a click do.
+namespace nl.panel
+
+/// Takes out what the app is to do.
+pub fn Panel.take_asks(mut p: Panel) -> Vec<Ask> {
+    let out = move p.asks
+    p.asks = []
+    out
+}
+
+pub fn Panel.on(mut p: Panel, move msg: Msg) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    match move msg {
+        .Edit(change) => {
+            let before = p.query.value.clone()
+            let _ = p.query.apply_change(change)
+            if p.query.value.len() > nl.files.MAX_PATH {
+                let cut = nl.text.clip(p.query.value, nl.files.MAX_PATH).to_owned()
+                p.query.set(cut)
+            }
+            if p.query.value != before { p.edited() }
+        }
+        .Key(.Escape) => p.escape()
+        .Key(k) => p.key(k)
+        .Pick(i) => p.pick(i)
+        .Back => p.leave(.Closed)
+        .Settings => p.open(.Settings)
+        .Fill { slot, change } => nl.script_screen.fill(mut p, slot, change)
+        .Choose { slot, value } => nl.script_screen.choose(mut p, slot, value)
+        .Fix => p.asks.push(.FreeKey(p.welcome.clash()))
+        .Theme(t) => nl.settings_screen.tint(mut p, t)
+        .Chip(c) => if p.screen == .Welcome { p.welcome.choice = c } else { nl.settings_screen.pick(mut p, c) }
+        .Record => nl.settings_screen.record(mut p, !p.settings.recording())
+        .Flip(t) => p.turn(t, !p.switches.get(t), true)
+        .Press(b) => nl.settings_screen.press(mut p, b)
+    }
+}
+
+priv fn Panel.key(mut p: Panel, k: Key) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    match p.screen {
+        .Rows => p.rows_key(k)
+        .Page { url, .. } => {
+            if k == .CmdEnter { p.go(.OpenUrl(url.clone())) }
+        }
+        .Settings => nl.settings_screen.key(mut p, k)
+        .Clipboard => nl.clipboard_screen.key(mut p, k)
+        .Script => nl.script_screen.key(mut p, k)
+        .Welcome => nl.welcome_screen.key(mut p, k)
+    }
+}
+
+priv fn Panel.pick(mut p: Panel, i: u64) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    match p.screen {
+        .Rows | .Page { .. } => {
+            p.sel = i
+            p.activate(false)
+        }
+        .Clipboard => nl.clipboard_screen.pick(mut p, i)
+        .Script => nl.script_screen.act(mut p, i)
+        .Welcome => nl.welcome_screen.pick(mut p, i)
+        .Settings => {}
+    }
+}
+
+// ----- the screens -----
+
+/// `next` in place of the screen up, which goes. The screen up, opened
+/// again, stays and takes what is new.
+pub fn Panel.open(mut p: Panel, move next: Screen) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    if p.screen.kind() != next.kind() { p.leave(.Replaced) }
+    p.screen = move next
+    match p.screen {
+        .Page { url, .. } => p.asks.push(.Page(.Some(url.clone())))
+        .Settings => { p.settings = nl.settings_screen.State { custom: p.settings.custom } }
+        .Clipboard => nl.clipboard_screen.opened(mut p)
+        .Script => p.query.set("")
+        .Rows | .Welcome => {}
+    }
+}
+
+/// The screen up goes for `why`, unless its kind lasts through it: the rows
+/// are up again.
+pub fn Panel.leave(mut p: Panel, why: nl.screen.Why) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    let was = p.screen.kind()
+    if nl.screen.lasts(was, why) { return }
+    p.screen = .Rows
+    match was {
+        .Rows => {}
+        .Preview => p.asks.push(.Page(.None))
+        .Settings => nl.settings_screen.record(mut p, false)
+        .Clipboard => p.clear_field()
+        .Script => nl.script_screen.closed(mut p)
+        .Welcome => {
+            // Another screen over it skips it, without the key it shows.
+            nl.welcome_screen.ended(mut p, why != .Replaced)
+            p.clear_field()
+        }
+    }
+}
+
+/// Escape, on any screen: the screen goes, and the panel with it.
+pub fn Panel.escape(mut p: Panel) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    p.leave(.Closed)
+    p.asks.push(.Hide)
+}
+
+/// The field the rows' again, empty: a screen that searched in it went.
+priv fn Panel.clear_field(mut p: Panel) needs { nl.kv.Store, std.Log } {
+    p.query.set("")
+    p.revealed = false
+    p.edited()
+}
+
+/// The panel is shown at `p.now`: at the root (no query, the first row) when
+/// it was away for long, which is true; else as it was left, less the screens
+/// that last only while it is up. The query is selected, the keys its own.
+pub fn Panel.show(mut p: Panel) -> bool needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    let why = p.away.shown(p.now)
+    if why == .Popped { p.query.set("") }
+    p.leave(why)
+    // Suggestions follow what was opened since.
+    p.rebuild()
+    p.revealed = true
+    p.query.select_all()
+    why == .Popped
+}
+
+pub fn Panel.hidden(mut p: Panel) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    nl.settings_screen.record(mut p, false)
+    p.away.hid(p.now)
+    p.note = ""
+}
+
+// ----- the rows for the query -----
+
+/// The text changed: it carries on from the last answer taken.
+priv fn Panel.edited(mut p: Panel) needs { nl.kv.Store, std.Log } {
+    p.revealed = false
+    p.base = p.last.clone()
+    p.copied = false
+    if p.carried is .Some(text) && text != p.query.value { p.carried = .None }
+    if p.screen.kind() == .Clipboard {
+        p.clips.note = ""
+        p.clips.refresh(p.query.value)
+        return
+    }
+    // Typing takes a page away: the rows are for the new words.
+    if p.screen is .Page { words, .. } && words != p.query.value {
+        p.screen = .Rows
+        p.asks.push(.Page(.None))
+    }
+    p.rebuild()
+}
+
+/// The rows for the query as it is. Google is asked for completions not in hand.
+pub fn Panel.rebuild(mut p: Panel) needs { nl.kv.Store, std.Log } {
+    let words = p.words().to_owned()
+    p.find_files(words)
+    p.completions = []
+    let held = std.num.max(p.held_h, p.rows_height())
+    p.held_h = 0.0
+    p.fill()
+    // Conversion targets are completed here, without sending them to Google.
+    let asks = p.res.google is .Some(_) && !p.res.pending && p.switches.suggest && nl.suggest.eligible(words)
+        && nl.convert.target(words) is .None
+    if asks {
+        // The answer, or one to fewer letters, stands in meanwhile.
+        let known = p.cache.lookup(words)
+        if !known.list.is_empty() {
+            p.completions = known.list
+            p.fill()
+        }
+        if !known.whole {
+            p.held_h = held
+            p.asks.push(.Complete(words))
+        }
+    }
+    // The first row: an app, the answer, or the search for what was typed;
+    // never a completion nobody picked (they come after it).
+    p.sel = p.res.actionable(0)
+}
+
+/// Keeps the matching files while the new words are looked for. Words the
+/// answer's card takes are not searched for.
+priv fn Panel.find_files(mut p: Panel, words: str) {
+    let looks = p.switches.files && p.carried is .None && (nl.paths.is_path(words) || nl.spotlight.eligible(words))
+    if looks && nl.results.math(words, p.rates_view(), p.base) is .None {
+        p.found.filter(words, p.home)
+        p.asks.push(.Files(words.clone()))
+    } else {
+        p.found = nl.files.List {}
+    }
+}
+
+priv fn Panel.rates_view(p: Panel) -> Option<view nl.rates_table.Rates> {
+    if p.rates is .Some(r) { .Some(r) } else { .None }
+}
+
+priv fn Panel.fill(mut p: Panel) {
+    p.list_gen += 1
+    let words = p.words().to_owned()
+    let links = p.links()
+    p.res = nl.results.build(nl.results.Input {
+        words,
+        base: p.base.clone(),
+        carried: p.carried is .Some(_),
+        index: p.index,
+        tally: p.tally,
+        now: p.now,
+        starters: p.starters,
+        quicklinks: links,
+        completions: p.completions,
+        rates: p.rates_view(),
+        rates_failed: p.rates_failed,
+        clip_on: p.clips.store is .Some(_),
+        found: p.found,
+        panes: p.panes,
+        commands: p.commands,
+    })
+    if p.res.need_rates { p.asks.push(.Rates) }
+}
+
+/// The rows again for the same query with what landed: the selection stays on
+/// the row it was on, wherever that row now is, so Return a moment after
+/// typing does what the panel showed. A card that was waiting on rates and is
+/// the answer now is first again, and selected.
+priv fn Panel.refill(mut p: Panel, land: |mut Panel| -> ()) {
+    let was: Option<(nl.results.Kind, str)> = if p.selected() is .Some(r) { .Some((r.kind, p.identity(r))) } else { .None }
+    let pending = p.res.pending
+    land(mut p)
+    p.fill()
+    p.sel = 0
+    if pending && !p.res.pending { return }
+    let .Some((kind, id)) = was else { return }
+    for i in 0..p.res.rows.len() {
+        let r: view nl.results.Row = p.res.rows[i]
+        if r.kind == kind && p.identity(r) == id {
+            p.sel = i
+            return
+        }
+    }
+}
+
+/// What makes a row the same row in another list: a file's path and a
+/// completion's words, whose places move with each answer; the rest by place.
+priv fn Panel.identity(p: Panel, r: nl.results.Row) -> str {
+    match r.kind {
+        .File => p.found.entries[r.item].path.clone()
+        .Suggest => nl.suggest.plain(p.completions[r.item])
+        _ => "${r.item}"
+    }
+}
+
+/// Whether an answer to `typed` would be listed: Google is asked only while
+/// it would.
+pub fn Panel.wants(p: Panel, typed: str) -> bool {
+    p.switches.suggest && p.screen.kind() == .Rows && nl.suggest.plain(typed) == nl.suggest.plain(p.words())
+}
+
+/// Google's answer to `typed`: its completions, or none when none are coming.
+/// The room kept for them goes; completions are kept, and listed if `typed` is
+/// still what is typed.
+pub fn Panel.answered(mut p: Panel, typed: str, said: Option<Vec<str>>) {
+    if nl.suggest.plain(typed) == nl.suggest.plain(p.words()) { p.held_h = 0.0 }
+    // Turned off while it was on its way: nothing of it is kept or listed.
+    if !p.switches.suggest { return }
+    let .Some(list) = said else { return }
+    p.cache.put(typed, list)
+    if p.wants(typed) { p.refill({ mut q => q.completions = list.clone() }) }
+}
+
+/// Files found land only for the words still in the field.
+pub fn Panel.files_found(mut p: Panel, typed: str, found: nl.files.List) {
+    if p.switches.files && typed == p.words() { p.refill({ mut q => q.found = found.clone() }) }
+}
+
+/// The rates came, or could not be had.
+pub fn Panel.rates_landed(mut p: Panel, rates: Option<nl.rates_table.Rates>, failed: bool) {
+    p.refill({ mut q =>
+        if rates is .Some(_) { q.rates = rates.clone() }
+        q.rates_failed = failed
+    })
+}
+
+// ----- keys -----
+
+priv fn Panel.rows_key(mut p: Panel, k: Key) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    let n = p.res.rows.len()
+    match k {
+        .Down => { if n > 0 { p.sel = (p.sel + 1) % n } }
+        .Up => { if n > 0 { p.sel = (p.sel + n - 1) % n } }
+        .Enter => p.activate(false)
+        .CmdEnter => p.activate(true)
+        .Settings => p.open(.Settings)
+        .Number(i) => {
+            if i < n {
+                p.sel = i
+                p.activate(false)
+            }
+        }
+        .Tab | .Right => p.complete()
+        _ => {}
+    }
+}
+
+/// Whether the answer is selected, to be carried on in the field.
+priv fn Panel.on_answer(p: Panel) -> bool {
+    p.res.taken is .Some(_) && p.selected() is .Some(r) && r.kind == .Calc
+}
+
+/// Tab (and → at the field's end) takes the answer, the selected file's path
+/// while a path is typed, or what the field completes.
+priv fn Panel.complete(mut p: Panel) needs { nl.kv.Store, std.Log } {
+    if p.on_answer() {
+        p.last = p.res.taken.clone()
+        p.query.set(p.res.copy.clone())
+        p.carried = .Some(p.query.value.clone())
+        return p.edited()
+    }
+    if p.selected() is .Some(r) && r.kind == .File && nl.paths.is_path(p.words()) {
+        let e: view nl.files.Entry = p.found.entries[r.item]
+        let path = if e.folder && !e.path.ends_with("/") { "${e.path}/" } else { e.path.clone() }
+        p.query.set(path)
+        return p.edited()
+    }
+    let more = p.completion()
+    if more.is_empty() { return }
+    p.query.set("${p.query.value}$more")
+    let words = p.words().to_owned()
+    p.tally.converted(words)
+    p.edited()
+}
+
+/// Whether Tab, or → at the end of the text, has something to take.
+pub fn Panel.completes(p: Panel) -> bool { p.on_answer() || !p.completion().is_empty() }
+
+/// What the query is the start of, drawn faintly after it: the top app's
+/// name when one is listed first ("saf" → "ari"), else Google's first
+/// completion that goes on from the words ("liquid gl" → "ass"). Return never
+/// takes it: Return is the selected row.
+pub fn Panel.completion(p: Panel) -> str {
+    let q: view str = p.query.value
+    if q.is_empty() || p.revealed { return "" }
+    if nl.convert.target(q) is .Some(_) { return nl.convert.completion(q, p.tally.learning.conversions) }
+    if p.res.rows.is_empty() { return "" }
+    // A card still waiting is not what is typed for.
+    let r: view nl.results.Row = p.res.rows[p.res.actionable(0)]
+    match r.kind {
+        .App => rest(p.index.apps[r.item].name, q)
+        .Script => rest(p.index.scripts[r.item].title, q)
+        .Quicklink => {
+            if p.res.google != .Some(r.item) { return "" }
+            for said in p.completions {
+                let more = rest(said, q)
+                if !more.is_empty() { return more }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// What `name` adds to `q`, when `q` starts it.
+priv fn rest(name: str, q: str) -> str {
+    if name.len() <= q.len() || !nl.text.starts_with_fold(name, q) || !name.is_char_boundary(q.len()) { return "" }
+    name[q.len()..].clone()
+}
+
+// ----- opening a row -----
+
+/// Return on the selected row, or ⌘↩ (`out`): a search goes where Return
+/// doesn't send it.
+priv fn Panel.activate(mut p: Panel, out: bool) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    if p.res.rows.is_empty() { return }
+    let r = p.res.rows[p.res.actionable(p.sel)].clone()
+    let words = p.words().to_owned()
+    match r.kind {
+        .Calc => p.copy_answer(words)
+        .App => {
+            let path = p.index.apps[r.item].path.clone()
+            p.tally.teach(words, path)
+            p.opened(path)
+            p.go(.OpenPath(path))
+        }
+        .Script => {
+            let x = p.index.scripts[r.item].clone()
+            p.tally.teach(words, x.key)
+            p.opened(x.key)
+            if x.file is .Some(file) { nl.script_screen.start(mut p, file, x.title) } else { p.go(.OpenScripts) }
+        }
+        .File => {
+            let path = p.found.entries[r.item].path.clone()
+            p.opened(path)
+            p.go(.OpenPath(path))
+        }
+        .Pane => {
+            let url = p.panes[r.item].url()
+            p.opened(url)
+            p.go(.OpenUrl(url))
+        }
+        .Command => {
+            let c = p.commands[r.item].clone()
+            p.opened(c.key())
+            p.note = ""
+            p.asks.push(.Command(c.argv))
+        }
+        .Settings => p.open(.Settings)
+        .Clipboard => p.open(.Clipboard)
+        .Quicklink => {
+            let argument = p.res.argument(words).to_owned()
+            p.search_with(r.item, argument, p.switches.browser == out)
+        }
+        .Suggest => {
+            let said = p.completions[r.item].clone()
+            let .Some(google) = p.res.google else { return }
+            // Its words fill the field, as a search box's would.
+            if !out {
+                p.query.set(said)
+                p.edited()
+            }
+            p.search_with(google, said, p.switches.browser == out)
+        }
+    }
+}
+
+priv fn Panel.opened(mut p: Panel, key: str) needs { nl.kv.Store, std.Log } { p.tally.bump(key, p.now) }
+
+priv fn Panel.copy_answer(mut p: Panel, words: str) needs { nl.kv.Store, std.Log } {
+    if p.res.copy.is_empty() { return }
+    p.tally.converted(words)
+    p.asks.push(.CopyText(p.res.copy.clone()))
+    p.copied = true
+    p.last = p.res.taken.clone()
+}
+
+/// Quicklink `i`'s page for `words`: in the panel when `here` and it can show
+/// one, else in the browser.
+priv fn Panel.search_with(mut p: Panel, i: u64, words: str, here: bool) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    let links = p.links()
+    if i >= links.len() { return }
+    let .Some(url) = nl.web.url(links[i].url, words) else {
+        std.Log.warn("the address of ${links[i].name} for these words is too long")
+        return
+    }
+    if here && nl.platform.preview() { p.open(.Page { url, words: p.query.value.clone() }) } else { p.go(.OpenUrl(url)) }
+}
+
+priv fn Panel.go(mut p: Panel, move ask: Ask) {
+    p.asks.push(move ask)
+    p.asks.push(.Hide)
+}
+
+// ----- what is kept -----
+
+/// The one way a switch changes: kept, its owner told, and synced when it
+/// syncs and changed `here`.
+pub fn Panel.turn(mut p: Panel, t: nl.toggles.Toggle, on: bool, here: bool) needs { nl.kv.Store, std.Log } {
+    if on == p.switches.get(t) { return }
+    let kept = if t.row().pref is .Some(k) { nl.prefs.set_flag(k, on) } else { true }
+    // History never records against what the next launch reads: on only once
+    // kept, off at once.
+    let now = on && (kept || t != .Clipboard)
+    if !kept && !on { std.Log.warn("${t.row().title} is off until Nanolight quits; that could not be saved") }
+    p.switches.set(t, now)
+    if t == .Clipboard {
+        if p.clips.store.take() is .Some(store) {
+            store.on = now
+            p.clips.store = .Some(move store)
+        }
+    }
+    p.asks.push(.Switched { toggle: t, on: now })
+    if here && t.row().syncs { p.touched() }
+    // The rows follow the suggestions and file search.
+    if t == .Suggest || t == .Files { p.rebuild() }
+}
+
+/// The one way the key changes: kept, registered, synced when chosen `here`.
+pub fn Panel.use_key(mut p: Panel, c: nl.keys.Choice, here: bool) needs { nl.kv.Store, std.Log } {
+    p.choice = c
+    let _ = nl.prefs.set_hotkey(c)
+    p.asks.push(.UseKey(c))
+    if here { p.touched() }
+}
+
+/// This machine changed one of the choices that sync, just now.
+priv fn Panel.touched(mut p: Panel) needs { nl.kv.Store, std.Log } {
+    // Unkept, this change then syncs as an older one.
+    let _ = nl.prefs.set_int(.SyncAt, p.now)
+    p.asks.push(.Sync)
+}

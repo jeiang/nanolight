@@ -1,0 +1,318 @@
+/// Settings, in the panel itself: the shortcut, the switches, the sync status,
+/// updates. Esc closes it and the panel; ↑/↓ move, Return and Space do the
+/// row. The shortcut is one of four or, on a Mac, any key recorded with ⌘, ⌥
+/// or ⌃. What it lists (`parts`) is the one order for the drawing, the keys and
+/// the height.
+namespace nl.settings_screen
+
+/// Recording a key of one's own: not, waiting for one, or waiting after one
+/// that was refused.
+@derive(Copy, Eq)
+enum KeyInput { Idle, Recording, Refused }
+
+@derive(Copy, Eq)
+enum Cleared { No, Done, Failed }
+
+@derive(Copy)
+pub struct State {
+    sel: u64 = 0
+    /// The last chip's key, recorded (this run or before), if any.
+    custom: Option<nl.keys.Choice> = .None
+    key_input: KeyInput = .Idle
+    cleared: Cleared = .No
+}
+
+pub fn State.recording(s: State) -> bool { s.key_input != .Idle }
+
+@derive(Copy, Eq)
+pub enum Button { ClearClipboard, Updates, Welcome, Quit }
+
+/// One thing Settings lists, as drawn; `Themes` is in the header.
+@derive(Copy, Eq)
+enum Part {
+    Heading(Heading)
+    Chips
+    Switch(nl.toggles.Toggle)
+    Button(Button)
+    Sync
+    Version
+    Themes
+}
+
+@derive(Copy, Eq)
+enum Heading { Key, Search, Machine, Clipboard, Sync, Updates }
+
+priv fn Heading.text(h: Heading) -> str {
+    match h {
+        .Key => "Open ${nl.chrome.APP_NAME} with"
+        .Search => "Search"
+        .Machine => "This ${nl.platform.machine()}"
+        .Clipboard => nl.results.CLIPBOARD_TITLE
+        .Sync => "Sync Across ${nl.platform.machines()}"
+        .Updates => "Updates"
+    }
+}
+
+/// What this build lists, top to bottom, with or without the clipboard's. A
+/// heading shows with any of what is under it.
+priv fn parts(clip: bool) -> Vec<Part> {
+    let out: Vec<Part> = [.Heading(.Key), .Chips]
+    let groups: [(Heading, nl.toggles.Section); 3] = [(.Search, .Search), (.Machine, .Machine), (.Clipboard, .Clipboard)]
+    for (heading, section) in groups {
+        let shown = [t for t in nl.toggles.ALL if t.row().section == section && t.present(clip)]
+        if shown.is_empty() { continue }
+        out.push(.Heading(heading))
+        for t in shown { out.push(.Switch(t)) }
+    }
+    if clip { out.push(.Button(.ClearClipboard)) }
+    out.push(.Heading(.Sync))
+    out.push(.Sync)
+    if nl.platform.updater() {
+        out.push(.Heading(.Updates))
+        out.push(.Version)
+        out.push(.Button(.Updates))
+    }
+    out.push(.Button(.Welcome))
+    out.push(.Button(.Quit))
+    out
+}
+
+/// What ↑/↓ select: the parts that do something, then the theme's swatches.
+priv fn rows(clip: bool) -> Vec<Part> {
+    let out = parts(clip)
+    out.retain { x => !(x is .Heading(_) || x == .Sync || x == .Version) }
+    out.push(.Themes)
+    out
+}
+
+priv fn Part.height(x: Part) -> f32 {
+    match x {
+        .Heading(_) => 14.0
+        .Chips => nl.chrome.CHIP_H
+        .Switch(_) | .Button(_) => 36.0
+        .Sync | .Version => 15.0
+        .Themes => 0.0
+    }
+}
+
+/// The gap between the parts, tighter on the Mac to fit its rows.
+priv fn gap() -> f32 { if nl.platform.mac() { 7.0 } else { 10.0 } }
+const PAD_TOP: f32 = 2.0
+const PAD_BOTTOM: f32 = 6.0
+
+pub fn height(clip: bool) -> f32 {
+    let list = parts(clip)
+    let sum = nl.chrome.HEADER_H + PAD_TOP + PAD_BOTTOM + 1.0 + nl.chrome.FOOTER_H + gap() * (list.len() - 1).to_f32()
+    for x in list { sum += x.height() }
+    sum
+}
+
+// ----- what it does -----
+
+priv fn selected(p: nl.panel.Panel) -> Part {
+    let list = rows(p.clips.store is .Some(_))
+    list[std.num.min(p.settings.sel, list.len() - 1)]
+}
+
+pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    let n = rows(p.clips.store is .Some(_)).len()
+    let row = selected(p)
+    match k {
+        .Down => { p.settings.sel = (p.settings.sel + 1) % n }
+        .Up => { p.settings.sel = (p.settings.sel + n - 1) % n }
+        .Left | .Right => {
+            let back = k == .Left
+            if row == .Chips { pick(mut p, p.choice.step(back)) }
+            if row == .Themes { tint(mut p, p.theme.step(back)) }
+        }
+        .Enter | .Space => {
+            match row {
+                // ←/→ step through the four; Return records one's own.
+                .Chips => if nl.keys.any_key() { record(mut p, !p.settings.recording()) } else { pick(mut p, p.choice.step(false)) }
+                .Switch(t) => p.turn(t, !p.switches.get(t), true)
+                .Button(b) => press(mut p, b)
+                .Themes => tint(mut p, p.theme.step(false))
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A key chosen: kept, used, and synced.
+pub fn pick(mut p: nl.panel.Panel, c: nl.keys.Choice) needs { nl.kv.Store, std.Log } {
+    record(mut p, false)
+    if c.preset() is .None { p.settings.custom = .Some(c) }
+    p.use_key(c, true)
+}
+
+pub fn tint(mut p: nl.panel.Panel, t: nl.palette.Theme) needs { nl.kv.Store, std.Log } {
+    p.theme = t
+    let _ = nl.prefs.set_text(.Theme, t.name())
+    p.asks.push(.Tint(t))
+}
+
+/// Starts or stops waiting for a key of one's own: until it has one, the app
+/// hands every key pressed to `recorded`.
+pub fn record(mut p: nl.panel.Panel, on: bool) {
+    if on == p.settings.recording() { return }
+    p.settings.key_input = if on { .Recording } else { .Idle }
+    p.asks.push(.Record(on))
+}
+
+/// A key pressed while recording: kept and used, or not.
+pub fn recorded(mut p: nl.panel.Panel, r: nl.keys.Recorded) needs { nl.kv.Store, std.Log } {
+    if !p.settings.recording() { return }
+    match r {
+        .Unusable => { p.settings.key_input = .Refused }
+        .Cancel => record(mut p, false)
+        .Key(c) => pick(mut p, c)
+    }
+}
+
+pub fn press(mut p: nl.panel.Panel, b: Button) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    match b {
+        .ClearClipboard => { p.settings.cleared = if nl.clipboard_screen.clear(mut p) { .Done } else { .Failed } }
+        .Updates => p.asks.push(if p.about.ready is .Some(_) { .RestartToUpdate } else { .CheckUpdates })
+        .Welcome => nl.welcome_screen.start(mut p)
+        .Quit => p.asks.push(.Quit)
+    }
+}
+
+// ----- how it looks -----
+
+pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let sel = selected(p)
+    v.row("head", ui.Box { h: nl.chrome.fixed(nl.chrome.HEADER_H), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        nl.chrome.say(mut v, "title", "Settings", nl.chrome.Ink { size: 18.0, face: ui.FACE_SEMIBOLD, color: c.text })
+        nl.chrome.spread(mut v, "gap")
+        themes(p, c, sel == .Themes, mut v)
+    }
+    let pad = ui.Insets { left: 20.0, right: 20.0, top: PAD_TOP, bottom: PAD_BOTTOM }
+    let list = parts(p.clips.store is .Some(_))
+    v.col("body", ui.Box { h: .Fill, gap: gap(), pad }) { mut v =>
+        for i in 0..list.len() {
+            let x = list[i]
+            match x {
+                .Chips => chips(p, c, mut v)
+                .Switch(t) => switch_row(t, p.switches.get(t), sel == x, c, mut v)
+                .Button(b) => button(p, b, sel == x, c, mut v)
+                _ => {
+                    v.row_ix(i, ui.Box { h: nl.chrome.fixed(x.height()), align: .Center }) { mut v =>
+                        match x {
+                            .Heading(h) => nl.chrome.heading(mut v, "name", h.text(), c)
+                            .Sync => note(mut v, p.about.sync, c)
+                            _ => note(mut v, "${nl.chrome.APP_NAME} ${p.about.version}", c)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    nl.chrome.footer(mut v, c, [nl.chrome.close_key()]) { mut v => nl.chrome.spread(mut v, "left") }
+}
+
+priv fn note(mut v: ui.View<nl.panel.Msg>, text: str, c: nl.palette.Palette) {
+    nl.chrome.say_cut(mut v, "note", text, nl.chrome.Ink { size: 12.5, color: c.sub })
+}
+
+/// The theme's swatches, in the header: always in sight, however many rows
+/// are under it.
+priv fn themes(p: nl.panel.Panel, c: nl.palette.Palette, on: bool, mut v: ui.View<nl.panel.Msg>) {
+    let box = v.style(ui.Style { radius: 10.0, bg: if on { .Some(c.sel) } else { .None } })
+    v.row("themes", ui.Box { w: .Hug, h: nl.chrome.fixed(30.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: box }) { mut v =>
+        let color = if on { c.text } else { c.sub }
+        nl.chrome.say(mut v, "name", p.theme.title(), nl.chrome.Ink { size: 12.5, face: ui.FACE_MEDIUM, color })
+        v.spacer("gap", nl.chrome.fixed(4.0), nl.chrome.fixed(1.0))
+        for i in 0..nl.palette.THEMES.len {
+            let t = nl.palette.THEMES[i]
+            let ring = v.style(ui.Style {
+                corners: .Circle,
+                border_w: 1.0,
+                border: .Some(if t == p.theme { c.text.scale_alpha(0.7) } else { ui.Color.clear() }),
+            })
+            let dot = v.style(ui.Style { corners: .Circle, bg: .Some(t.hue(c.dark) ?? c.sub) })
+            v.row_ix(i, ui.Box { w: nl.chrome.fixed(20.0), h: nl.chrome.fixed(20.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+                v.rect("dot", ui.Box { w: nl.chrome.fixed(12.0), h: nl.chrome.fixed(12.0), style: dot })
+            }
+            v.on_click(.Theme(t))
+        }
+    }
+}
+
+priv fn chips(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.row("chips", ui.Box { h: nl.chrome.fixed(nl.chrome.CHIP_H), gap: 8.0, align: .Center }) { mut v =>
+        for i in 0..nl.keys.ALL.len {
+            let k = nl.keys.ALL[i]
+            let on = k == p.choice && !p.settings.recording()
+            nl.chrome.chip(mut v, "key$i", k.text(), on, 13.5, c, .Chip(k))
+        }
+        // One's own: the key recorded, or a press away.
+        if nl.keys.any_key() {
+            let custom = if p.choice.preset() is .None { Option.Some(p.choice) } else { p.settings.custom }
+            let label = match p.settings.key_input {
+                .Refused => "Add ⌘, ⌥ or ⌃"
+                .Recording => "Type a shortcut"
+                .Idle => if custom is .Some(k) { k.text() } else { "Record…" }
+            }
+            let on = p.settings.recording() || custom == .Some(p.choice)
+            nl.chrome.chip(mut v, "own", label, on, 13.5, c, .Record)
+            if p.settings.recording() { nl.chrome.cap(mut v, "esc", "esc", c) }
+        }
+    }
+}
+
+priv fn switch_row(t: nl.toggles.Toggle, on: bool, sel: bool, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let st = v.style(ui.Style { radius: 10.0, bg: if sel { .Some(c.sel) } else { .None } })
+    let title = t.row().title
+    v.row(title, ui.Box { h: nl.chrome.fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: st }) { mut v =>
+        v.describe_switch(on)
+        nl.chrome.say(mut v, "title", title, nl.chrome.Ink { face: ui.FACE_MEDIUM, color: c.text })
+        nl.chrome.spread(mut v, "gap")
+        mark(on, c, mut v)
+    }
+    v.on_click(.Flip(t))
+}
+
+/// A quiet on/off mark, its knob at the right when on.
+pub fn mark(on: bool, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { c.ok() } else { c.tile }) })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(nl.palette.hex(0xffffff)) })
+    let justify: ui.Justify = if on { .End } else { .Start }
+    v.row("mark", ui.Box { w: nl.chrome.fixed(40.0), h: nl.chrome.fixed(24.0), align: .Center, justify, pad: ui.Insets.xy(2.0, 0.0), style: track }) { mut v =>
+        v.rect("knob", ui.Box { w: nl.chrome.fixed(20.0), h: nl.chrome.fixed(20.0), style: knob })
+    }
+}
+
+priv fn button(p: nl.panel.Panel, b: Button, sel: bool, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let label = match b {
+        .ClearClipboard => match p.settings.cleared {
+            .No => "Clear History"
+            .Done => "${nl.results.CLIPBOARD_TITLE} Cleared"
+            .Failed => "Could Not Clear History"
+        }
+        .Updates => if p.about.ready is .Some(version) { "Restart to Update to $version" } else { "Check for Updates" }
+        .Welcome => "Show Welcome Again"
+        .Quit => "Quit ${nl.chrome.APP_NAME}"
+    }
+    let name = match b {
+        .ClearClipboard => "clear"
+        .Updates => "updates"
+        .Welcome => "welcome"
+        .Quit => "quit"
+    }
+    let bg = if sel { c.sel } else { c.tile.scale_alpha(0.45) }
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(bg), border: .Some(c.rim), border_w: 1.0 })
+    v.row(name, ui.Box { h: nl.chrome.fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        nl.chrome.say(mut v, "label", label, nl.chrome.Ink { face: ui.FACE_MEDIUM, color: c.text })
+        nl.chrome.spread(mut v, "gap")
+        if sel { nl.chrome.cap(mut v, "return", "↩", c) }
+    }
+    v.on_click(.Press(b))
+}
+
+test "Settings fits in the panel, however much it lists" {
+    assert height(true) <= nl.chrome.MAX_HEIGHT && height(false) < height(true)
+    // Every switch this build has is a row.
+    for t in nl.toggles.ALL { assert rows(true).contains(.Switch(t)) == t.present(true) }
+}

@@ -1,0 +1,154 @@
+/// What every screen of the panel lays out alike: its size, the heights of its
+/// header, footer, rows and section heads, and the pieces drawn the same on
+/// each screen.
+namespace nl.chrome
+
+pub const APP_NAME: str = "Nanolight"
+
+pub const WIDTH: f32 = 680.0
+pub const RADIUS: f32 = 18.0
+pub const HEADER_H: f32 = 58.0
+pub const FOOTER_H: f32 = 38.0
+pub const ROW_H: f32 = 40.0
+/// Round a list of rows, inside its hairlines.
+pub const LIST_PAD: f32 = 6.0
+/// A section's head over the launcher's rows.
+pub const SECTION_H: f32 = 28.0
+/// The answer's card: the answer over its chip, with room round them.
+pub const CARD_H: f32 = 92.0
+/// The tallest the panel gets: the tallest list (math lists fewer), or a
+/// search's page.
+pub const MAX_HEIGHT: f32 = 754.0
+/// A small control's box: the gear, a back chevron, a row's tile.
+const BOX: f32 = 26.0
+/// A shortcut chip's height.
+pub const CHIP_H: f32 = 36.0
+/// How many rows a number key reaches: ⌘1…⌘9.
+pub const NUMBER_KEYS: u64 = 9
+
+pub fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+/// Text as it is drawn.
+@derive(Copy)
+pub struct Ink { size: f32 = 13.5, face: u8 = 0u8, color: ui.Color }
+
+pub fn Ink.style(i: Ink) -> ui.Style { ui.Style { font: ui.Font.sized(i.size, i.face), color: .Some(i.color) } }
+
+/// `text`, as wide as it is.
+pub fn say<Msg>(mut v: ui.View<Msg>, key: str, text: str, ink: Ink) {
+    let st = v.style(ink.style())
+    v.text(key, text, st)
+}
+
+/// `text` on one line in the room left, ended with an ellipsis when it is cut.
+pub fn say_cut<Msg>(mut v: ui.View<Msg>, key: str, text: str, ink: Ink) {
+    let st = v.style(ink.style())
+    v.text_box(key, text, .Fill, fixed(ink.size * 1.4), st)
+}
+
+/// Pushes what follows to the end of the row (or column).
+pub fn spread<Msg>(mut v: ui.View<Msg>, key: str) { v.spacer(key, .Fill, fixed(1.0)) }
+
+pub fn hairline<Msg>(mut v: ui.View<Msg>, key: str, p: nl.palette.Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.hair) })
+    v.rect(key, ui.Box { h: fixed(1.0), style: st })
+}
+
+/// A symbol in a square `box` points wide.
+pub fn symbol<Msg>(mut v: ui.View<Msg>, key: str, name: str, box: f32, size: f32, weight: u8, color: ui.Color) {
+    v.system_symbol(key, name, box, size, weight, .Color { color })
+}
+
+/// A row's picture when it has no icon of its own: a symbol on a quiet tile.
+pub fn tile<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, name: str) {
+    let st = v.style(ui.Style { bg: .Some(p.tile), radius: 7.0 })
+    v.row("tile", ui.Box { w: fixed(BOX), h: fixed(BOX), align: .Center, justify: .Center, style: st }) { mut v =>
+        symbol(mut v, "symbol", name, BOX, 13.0, 1u8, p.text)
+    }
+}
+
+/// An app's or a file's own icon.
+pub fn file_icon<Msg>(mut v: ui.View<Msg>, path: str) {
+    v.icon("icon", path, ui.Size { w: BOX, h: BOX }, ui.IconSpec { kind: .File, tint: .Native {} })
+}
+
+/// A key's cap: "↩", "⌘K".
+pub fn cap<Msg>(mut v: ui.View<Msg>, key: str, legend: str, p: nl.palette.Palette) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(5.0, 1.0),
+        radius: 4.0,
+        bg: .Some(p.text.scale_alpha(0.06)),
+        border: .Some(p.text.scale_alpha(0.12)),
+        border_w: 1.0,
+    })
+    v.row(key, ui.Box { w: .Hug, min_w: 18.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        say(mut v, "legend", legend, Ink { size: 10.5, face: ui.FACE_MEDIUM, color: p.sub })
+    }
+}
+
+/// A section's name, at the bottom of its head.
+pub fn section_head<Msg>(mut v: ui.View<Msg>, key: str, name: str, height: f32, p: nl.palette.Palette) {
+    let pad = ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 6.0 }
+    v.row(key, ui.Box { h: fixed(height), align: .End, pad }) { mut v => heading(mut v, "name", name, p) }
+}
+
+pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, name: str, p: nl.palette.Palette) {
+    say(mut v, key, name, Ink { size: 11.5, face: ui.FACE_SEMIBOLD, color: p.sub.scale_alpha(0.85) })
+}
+
+/// What a footer's key does, and the key; the first is the screen's main act.
+pub struct FootKey { what: str, key: str, main: bool = false }
+
+pub fn close_key() -> FootKey { FootKey { what: "Close", key: "esc" } }
+
+/// The footer: `left` in the room there is, then its keys with a line between each.
+pub fn footer<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, keys: Vec<FootKey>, left: |mut ui.View<Msg>| -> ()) {
+    hairline(mut v, "foot-line", p)
+    v.row("foot", ui.Box { h: fixed(FOOTER_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        left(mut v)
+        for i in 0..keys.len() {
+            let line = v.style(ui.Style { bg: .Some(p.hair) })
+            if i > 0 { v.rect("line$i", ui.Box { w: fixed(1.0), h: fixed(14.0), style: line }) }
+            let k: view FootKey = keys[i]
+            let color = if k.main { p.text.scale_alpha(0.85) } else { p.detail() }
+            say(mut v, "what$i", k.what, Ink { size: 12.0, face: if k.main { ui.FACE_MEDIUM } else { 0u8 }, color })
+            cap(mut v, "key$i", k.key, p)
+        }
+    }
+}
+
+/// The app's icon and `words`, at the footer's left.
+pub fn caption<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, words: str) {
+    app_icon(mut v, 16.0)
+    say_cut(mut v, "caption", words, Ink { size: 12.0, face: ui.FACE_MEDIUM, color: p.detail() })
+}
+
+/// The app's own icon: its bundle's, on a Mac.
+pub fn app_icon<Msg>(mut v: ui.View<Msg>, size: f32) {
+    v.icon("app-icon", "/Applications/Nanolight.app", ui.Size { w: size, h: size }, ui.IconSpec { kind: .File, tint: .Native {} })
+}
+
+/// The chevron that takes a screen away.
+pub fn back<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(p.tile), hover_bg: .Some(p.sel), radius: 7.0 })
+    v.row("back", ui.Box { w: fixed(BOX), h: fixed(BOX), align: .Center, justify: .Center, style: st }) { mut v =>
+        symbol(mut v, "chevron", "chevron.left", BOX, 13.0, 2u8, p.sub)
+    }
+    v.on_click(move msg)
+}
+
+/// A shortcut to pick, `on` when it is the one in use.
+pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, size: f32, p: nl.palette.Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(size, 0.0),
+        radius: 10.0,
+        bg: .Some(if on { p.sel } else { p.tile.scale_alpha(0.5) }),
+        border: .Some(if on { p.text.scale_alpha(0.35) } else { p.rim }),
+        border_w: 1.0,
+    })
+    v.row(key, ui.Box { w: .Hug, h: fixed(CHIP_H), align: .Center, style: st }) { mut v =>
+        let face = if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+        say(mut v, "label", label, Ink { size, face, color: if on { p.text } else { p.sub } })
+    }
+    v.on_click(move msg)
+}

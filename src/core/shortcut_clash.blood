@@ -1,0 +1,110 @@
+/// Who else may answer a key choice. Carbon grants a hot key even when another
+/// app holds the same one, so clashes are found here instead: in the system's
+/// own shortcuts (Spotlight's ⌘Space, the input sources' ⌃Space) and among the
+/// launchers that are running. On a PC, in the keys another program holds.
+namespace nl.shortcut_clash
+
+/// The system's shortcuts, by their id in `com.apple.symbolichotkeys`: those
+/// that may hold an offered key are named.
+pub const SPOTLIGHT: u32 = 64
+pub const FINDER_SEARCH: u32 = 65
+
+priv fn system_name(id: u32) -> str {
+    match id {
+        SPOTLIGHT => "Spotlight"
+        FINDER_SEARCH => "Finder's search window"
+        60 | 61 => "the input source switcher"
+        _ => "a macOS shortcut"
+    }
+}
+
+/// The key it holds on a Mac whose table doesn't list it: macOS may list a
+/// shortcut only once it has been changed.
+pub fn default_key(id: u32) -> Option<nl.keys.Choice> {
+    match id {
+        SPOTLIGHT => .Some(nl.keys.CMD_SPACE)
+        FINDER_SEARCH => .Some(nl.keys.ALL[3])
+        _ => .None
+    }
+}
+
+/// One of the system's shortcuts, its modifiers as AppKit's flags.
+@derive(Copy, Eq, Show)
+pub struct SystemKey { id: u32, enabled: bool, key: u32 = 0, mods: u64 = 0 }
+
+/// The Mac's table with the entries it leaves out.
+pub fn with_defaults(move found: Vec<SystemKey>) -> Vec<SystemKey> {
+    for id in [SPOTLIGHT, FINDER_SEARCH] {
+        let .Some(d) = default_key(id) else { continue }
+        if found.any({ k => k.id == id }) { continue }
+        found.push(SystemKey { id, enabled: true, key: d.code, mods: d.appkit() })
+    }
+    found
+}
+
+/// Launchers that open on ⌘Space or ⌥Space, as set up; ⌃Space and ⌥⌘Space are
+/// quiet: their bundle IDs and names.
+pub const LAUNCHERS: [(str, str); 4] = [
+    ("com.raycast.macos", "Raycast"),
+    ("com.runningwithcrayons.Alfred", "Alfred"),
+    ("com.peeklight.peekalight", "Peekalight"),
+    ("at.obdev.LaunchBar", "LaunchBar"),
+]
+
+/// Who holds which keys: looked at once, asked per choice (`clash`).
+pub struct Holders {
+    /// The Mac's shortcut table.
+    system: Vec<SystemKey> = []
+    /// A PC's: which of `nl.keys.ALL` another program holds.
+    taken: Vec<u64> = []
+    /// The launchers running, by name.
+    running: Vec<str> = []
+}
+
+/// What is in the way of a choice: a system shortcut that takes it first, and
+/// launchers that may be using it too.
+@derive(Eq)
+pub struct Clash { system: Option<str> = .None, launchers: Vec<str> = [] }
+
+pub fn Clash.clear(c: Clash) -> bool { c.system is .None && c.launchers.is_empty() }
+
+const NS_MODS: u64 = 1966080
+
+pub fn clash(c: nl.keys.Choice, h: Holders) -> Clash {
+    let out = Clash {}
+    if c.preset() is .Some(i) && h.taken.contains(i) { out.system = .Some("another app or your desktop") }
+    for k in h.system {
+        if k.enabled && k.key == c.code && (k.mods & NS_MODS) == c.appkit() {
+            out.system = .Some(system_name(k.id))
+            break
+        }
+    }
+    if c == nl.keys.CMD_SPACE || c == nl.keys.OPT_SPACE { out.launchers = h.running.clone() }
+    out
+}
+
+test "a clash is found in the system's shortcuts and among launchers" {
+    let h = Holders {
+        system: [
+            SystemKey { id: SPOTLIGHT, enabled: true, key: nl.keys.SPACE, mods: nl.keys.NS_CMD },
+            SystemKey { id: 60, enabled: false, key: nl.keys.SPACE, mods: nl.keys.NS_CTRL },
+            // Device bits beyond the modifiers don't hide a clash.
+            SystemKey { id: FINDER_SEARCH, enabled: true, key: nl.keys.SPACE, mods: nl.keys.NS_CMD | nl.keys.NS_OPT | (1 << 23) },
+            SystemKey { id: 33, enabled: true, key: 7, mods: nl.keys.NS_OPT },
+        ],
+        running: ["Peekalight"],
+    }
+    assert clash(nl.keys.CMD_SPACE, h) == (Clash { system: .Some("Spotlight"), launchers: ["Peekalight"] })
+    assert clash(nl.keys.CTRL_SPACE, h).clear()
+    assert clash(nl.keys.ALL[3], h) == (Clash { system: .Some("Finder's search window") })
+    assert clash(nl.keys.Choice { code: 7, mods: nl.keys.OPTION }, h).system == .Some("a macOS shortcut")
+    assert clash(nl.keys.CTRL_SPACE, Holders { taken: [2] }).system == .Some("another app or your desktop")
+}
+
+test "Spotlight holds ⌘Space unless the system's table says otherwise" {
+    assert clash(nl.keys.CMD_SPACE, Holders { system: with_defaults([]) }).system == .Some("Spotlight")
+    let off: Vec<SystemKey> = [SystemKey { id: SPOTLIGHT, enabled: false }]
+    assert clash(nl.keys.CMD_SPACE, Holders { system: with_defaults(off) }).clear()
+    let moved: Vec<SystemKey> = [SystemKey { id: SPOTLIGHT, enabled: true, key: nl.keys.SPACE, mods: nl.keys.NS_CTRL }]
+    assert clash(nl.keys.CMD_SPACE, Holders { system: with_defaults(moved) }).clear()
+}

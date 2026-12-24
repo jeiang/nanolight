@@ -1,0 +1,167 @@
+/// The panel's colors, light and dark: text, rows, hairlines, tiles. A theme
+/// other than `System` tints them with its hue, light or dark still as the
+/// system is.
+namespace nl.palette
+
+pub struct Palette {
+    dark: bool
+    text: ui.Color
+    sub: ui.Color
+    hair: ui.Color
+    sel: ui.Color
+    rim: ui.Color
+    tile: ui.Color
+    fill: ui.Color
+}
+
+/// On, done: a switch, a copy, a free key.
+pub fn Palette.ok(p: Palette) -> ui.Color { hex(if p.dark { 0x30d158 } else { 0x28a745 }) }
+/// In the way: a key another app holds.
+pub fn Palette.warn(p: Palette) -> ui.Color { hex(if p.dark { 0xe0a33a } else { 0xb26b00 }) }
+pub fn Palette.bad(p: Palette) -> ui.Color { hex(if p.dark { 0xff6961 } else { 0xc62828 }) }
+
+/// A row's name, but for the letters the query matched.
+pub fn Palette.name(p: Palette) -> ui.Color { p.text.scale_alpha(0.82) }
+/// What a row is, and the footer's own words.
+pub fn Palette.detail(p: Palette) -> ui.Color { p.sub.scale_alpha(0.8) }
+/// A row's ⌘1…⌘9.
+pub fn Palette.hint(p: Palette) -> ui.Color { p.sub.scale_alpha(0.5) }
+pub fn Palette.placeholder(p: Palette) -> ui.Color { p.sub.scale_alpha(0.75) }
+
+/// The panel's tint, chosen in Settings and kept by its name.
+@derive(Copy, Eq, Show)
+pub enum Theme { System, Ocean, Forest, Rose, Amber, Violet }
+
+pub const THEMES: [Theme; 6] = [.System, .Ocean, .Forest, .Rose, .Amber, .Violet]
+
+pub fn Theme.title(t: Theme) -> str {
+    match t {
+        .System => "System"
+        .Ocean => "Ocean"
+        .Forest => "Forest"
+        .Rose => "Rose"
+        .Amber => "Amber"
+        .Violet => "Violet"
+    }
+}
+
+/// How it is kept.
+pub fn Theme.name(t: Theme) -> str { std.text.ascii_lower_str(t.title()) }
+
+/// The theme kept by `name`; `System` for none, or one this build doesn't know.
+pub fn theme_named(name: str) -> Theme {
+    for t in THEMES {
+        if t.name() == name { return t }
+    }
+    .System
+}
+
+/// The theme's hue: brighter over dark, deeper over light. None for
+/// `System`, which keeps the greys.
+pub fn Theme.hue(t: Theme, dark: bool) -> Option<ui.Color> {
+    let (bright, deep): (u32, u32) = match t {
+        .System => { return .None }
+        .Ocean => (0x4aa8ff, 0x0a6fd6)
+        .Forest => (0x4fd18b, 0x1e8a50)
+        .Rose => (0xff6f9c, 0xd23a6c)
+        .Amber => (0xffb340, 0xc26a00)
+        .Violet => (0xb08cff, 0x7041d9)
+    }
+    .Some(hex(if dark { bright } else { deep }))
+}
+
+/// The search bar's glyph, and the menu bar icon's: SF Symbols, which only a
+/// Mac has.
+pub fn Theme.glyph(t: Theme) -> str {
+    if !nl.platform.mac() { return "magnifyingglass" }
+    match t {
+        .System => "magnifyingglass"
+        .Ocean => "sparkle.magnifyingglass"
+        .Forest => "leaf.fill"
+        .Rose => "heart.fill"
+        .Amber => "bolt.fill"
+        .Violet => "moon.stars.fill"
+    }
+}
+
+/// What's typed in the search bar, in points.
+pub fn Theme.field_size(t: Theme) -> f32 {
+    match t {
+        .System | .Amber => 21.0
+        .Ocean | .Violet => 22.0
+        .Forest => 20.0
+        .Rose => 23.0
+    }
+}
+
+/// The next or previous one, round.
+pub fn Theme.step(t: Theme, back: bool) -> Theme {
+    let at: u64 = 0
+    for i in 0..THEMES.len {
+        if THEMES[i] == t { at = i }
+    }
+    THEMES[(at + (if back { THEMES.len - 1 } else { 1 })) % THEMES.len]
+}
+
+pub fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+const WHITE: u32 = 0xffffff
+const BLACK: u32 = 0x000000
+
+/// Over the Mac's glass the fill is sheer; a PC's window has nothing behind it.
+pub fn of(dark: bool, theme: Theme) -> Palette {
+    let glass = nl.platform.mac()
+    let base = grey(dark, glass)
+    let .Some(h) = theme.hue(dark) else { return base }
+    if dark {
+        return Palette {
+            sub: base.sub.mix_srgb(h, 0.25),
+            hair: h.scale_alpha(0.22),
+            sel: h.scale_alpha(0.3),
+            rim: h.scale_alpha(0.2),
+            tile: h.scale_alpha(0.16),
+            fill: if glass { hex(0x141414).mix_srgb(h, 0.18).scale_alpha(0.72) } else { hex(0x161616).mix_srgb(h, 0.14) },
+            ..base
+        }
+    }
+    Palette {
+        sub: base.sub.mix_srgb(h, 0.2),
+        hair: h.scale_alpha(0.18),
+        sel: h.scale_alpha(0.18),
+        rim: h.scale_alpha(0.14),
+        tile: h.scale_alpha(0.12),
+        fill: if glass { hex(WHITE).mix_srgb(h, 0.1).scale_alpha(0.7) } else { hex(0xfafafa).mix_srgb(h, 0.08) },
+        ..base
+    }
+}
+
+priv fn grey(dark: bool, glass: bool) -> Palette {
+    if dark {
+        return Palette {
+            dark,
+            text: hex(0xeeeeee),
+            sub: hex(0xb5b5b5),
+            hair: hex(WHITE).scale_alpha(0.12),
+            sel: hex(WHITE).scale_alpha(0.16),
+            rim: hex(WHITE).scale_alpha(0.1),
+            tile: hex(WHITE).scale_alpha(0.09),
+            fill: if glass { hex(0x1a1a1a).scale_alpha(0.5) } else { hex(0x1b1b1c) },
+        }
+    }
+    Palette {
+        dark,
+        text: hex(0x292929),
+        sub: hex(0x6f6f6f),
+        hair: hex(BLACK).scale_alpha(0.09),
+        sel: hex(BLACK).scale_alpha(0.08),
+        rim: hex(BLACK).scale_alpha(0.05),
+        tile: hex(BLACK).scale_alpha(0.05),
+        fill: if glass { hex(WHITE).scale_alpha(0.45) } else { hex(0xf9f9fa) },
+    }
+}
+
+test "a theme is kept by name, and steps round" {
+    for t in THEMES { assert theme_named(t.name()) == t }
+    assert theme_named("plaid") == .System && theme_named("") == .System
+    assert Theme.System.step(true) == .Violet && Theme.Violet.step(false) == .System
+}

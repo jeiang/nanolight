@@ -173,6 +173,62 @@ pub fn recorded(code: u32, flags: u64, ch: u32) -> Recorded {
     if c.usable() { .Key(c) } else { .Unusable }
 }
 
+// ----- how it reads -----
+
+/// The modifiers' glyphs, in the order macOS draws them.
+const GLYPHS: [(u32, str); 4] = [(CONTROL, "⌃"), (OPTION, "⌥"), (SHIFT, "⇧"), (CMD, "⌘")]
+
+/// Keys that type nothing, but the function keys.
+const NAMED: [(u32, str); 15] = [
+    (SPACE, "Space"), (RETURN, "↩"), (KEYPAD_ENTER, "⌤"), (48, "⇥"), (51, "⌫"), (117, "⌦"), (ESCAPE, "⎋"), (123, "←"),
+    (124, "→"), (125, "↓"), (126, "↑"), (115, "↖"), (119, "↘"), (116, "⇞"), (121, "⇟"),
+]
+
+/// The names of the modifiers held, in order: glyphs on the Mac, words on a PC.
+pub fn Choice.held(c: Choice) -> Vec<str> {
+    let out: Vec<str> = []
+    if any_key() {
+        for (bit, glyph) in GLYPHS {
+            if (c.mods & bit) != 0 { out.push(glyph.clone()) }
+        }
+        return out
+    }
+    let pc = c.pc()
+    if pc.ctrl { out.push("Ctrl") }
+    if pc.alt { out.push("Alt") }
+    if pc.shift { out.push("Shift") }
+    out
+}
+
+/// The key alone, for a key cap: "Space", "X".
+pub fn Choice.key(c: Choice) -> str {
+    if function_key(c.code) is .Some(n) { return "F$n" }
+    for (code, name) in NAMED {
+        if code == c.code { return name.clone() }
+    }
+    let out = ""
+    if c.ch > 0x20 && c.ch != 0x7f {
+        out.push_scalar(if c.ch >= 'a' && c.ch <= 'z' { c.ch - 32 } else { c.ch })
+        return out
+    }
+    "Key ${c.code}"
+}
+
+/// "⌥ ⌘ Space", "⌥ X"; on a PC "Ctrl Alt Space".
+pub fn Choice.text(c: Choice) -> str {
+    let parts = c.held()
+    parts.push(c.key())
+    std.text.join(parts, " ")
+}
+
+test "a key reads as its modifiers, then the key" {
+    if !any_key() { return }
+    assert (Choice { code: 7, mods: OPTION, ch: 'x' }).text() == "⌥ X"
+    assert (Choice { mods: OPTION | CMD }).text() == "⌥ ⌘ Space"
+    assert (Choice { code: 96, mods: CONTROL | SHIFT }).text() == "⌃ ⇧ F5"
+    assert (Choice { code: 90, mods: 0 }).text() == "F20" && (Choice { code: 10 }).key() == "Key 10"
+}
+
 test "any key with ⌘, ⌥ or ⌃ can be recorded and kept" {
     // ⌥X, as AppKit reports it: X's code, Option's flag, "x".
     let .Key(x) = recorded(7, NS_OPT, 'x') else { assert false; return }

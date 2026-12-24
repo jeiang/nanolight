@@ -1,0 +1,277 @@
+/// The first run, inside the panel itself: no tour, no permissions. Three
+/// steps, each one thing to do: the shortcut, and who else holds it, by name,
+/// with the one thing that frees it; pressing it for real, the panel closing
+/// and coming back on the second press; a first search to run, and where
+/// Nanolight lives. Esc skips at any step, and it stays skipped.
+namespace nl.welcome_screen
+
+@derive(Copy, Eq)
+enum Step { Key, Try, Done }
+
+pub struct State {
+    step: Step = .Key
+    /// The key shown, which is used once the step is left.
+    choice: nl.keys.Choice = nl.keys.CMD_SPACE
+    holders: nl.shortcut_clash.Holders = nl.shortcut_clash.Holders {}
+    /// Step 2: the shortcut closed the panel, then opened it again.
+    closed: bool = false
+    reopened: bool = false
+    /// The key is set elsewhere (config.toml, a Nix build): no key step.
+    skip_key: bool = false
+}
+
+/// What to type, what it does, and an icon.
+priv fn examples() -> Vec<(str, str, str)> {
+    let app: (str, str, str) = match std.os.target() {
+        .MacOs => ("saf", "Open Safari", "app.badge")
+        .Windows => ("note", "Open Notepad", "doc.text")
+        _ => ("term", "Open a terminal", "terminal")
+    }
+    let math = if nl.platform.mac() { "plus.forwardslash.minus" } else { "plus" }
+    [app, ("2^10 * 3", "Do math", math), ("liquid glass", "Search the web", "sparkles")]
+}
+
+pub fn start(mut p: nl.panel.Panel) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    p.open(.Welcome)
+    let skip_key = p.welcome.skip_key
+    p.welcome = State { step: if skip_key { .Try } else { .Key }, choice: p.choice, skip_key }
+    p.asks.push(.LookAtKeys)
+}
+
+pub fn State.clash(s: State) -> nl.shortcut_clash.Clash { nl.shortcut_clash.clash(s.choice, s.holders) }
+
+pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    match (p.welcome.step, k) {
+        (.Key, .Left) => { p.welcome.choice = p.welcome.choice.step(true) }
+        (.Key, .Right) => { p.welcome.choice = p.welcome.choice.step(false) }
+        (.Key, .Enter) => {
+            use_choice(mut p)
+            p.welcome.step = .Try
+        }
+        (.Done, .Enter) => finish(mut p, "")
+        (.Done, .Number(i)) => pick(mut p, i)
+        _ => {}
+    }
+}
+
+/// A first search clicked, or chosen by its number.
+pub fn pick(mut p: nl.panel.Panel, i: u64) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    let list = examples()
+    if p.welcome.step == .Done && i < list.len() {
+        let (query, _, _) = list[i]
+        finish(mut p, query.clone())
+    }
+}
+
+/// Done: into the launcher, with `query` typed.
+priv fn finish(mut p: nl.panel.Panel, query: str) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    p.leave(.Closed)
+    p.query.set(query)
+    p.rebuild()
+}
+
+/// The hot key fired while the welcome is up, the panel `visible` before it.
+/// True when that was the second press: both ticks show for a moment, then
+/// `tried` brings the last step.
+pub fn pressed(mut p: nl.panel.Panel, visible: bool) -> bool {
+    if p.welcome.step != .Try { return false }
+    if visible { p.welcome.closed = true } else if p.welcome.closed { p.welcome.reopened = true }
+    p.welcome.reopened
+}
+
+pub fn tried(mut p: nl.panel.Panel) { if p.welcome.reopened { p.welcome.step = .Done } }
+
+/// Uses the key chosen, if it is not the one in use: using one syncs it, over
+/// another machine's.
+priv fn use_choice(mut p: nl.panel.Panel) needs { nl.kv.Store, std.Log } {
+    if p.welcome.choice != p.choice { p.use_key(p.welcome.choice, true) }
+}
+
+/// The welcome's one way out: kept as done, with the key shown on the key step
+/// or, when another screen opened over it, without it.
+pub fn ended(mut p: nl.panel.Panel, takes_choice: bool) needs { nl.kv.Store, std.Log } {
+    if takes_choice && p.welcome.step == .Key { use_choice(mut p) }
+    // Unkept, the welcome shows again at the next start.
+    let _ = nl.prefs.set_flag(.Onboarded, true)
+}
+
+// ----- how it looks -----
+
+pub fn height(s: State) -> f32 {
+    match s.step {
+        .Key => if s.clash().clear() { 330.0 } else { 360.0 }
+        .Try => 318.0
+        .Done => if nl.platform.login_ui() { 396.0 } else { 350.0 }
+    }
+}
+
+pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.col("page", ui.Box { h: .Fill }) { mut v =>
+        match p.welcome.step {
+            .Key => key_step(p.welcome, c, mut v)
+            .Try => try_step(p.welcome, c, mut v)
+            .Done => done_step(p, c, mut v)
+        }
+    }
+    let first: u64 = if p.welcome.skip_key { 1 } else { 0 }
+    let at: u64 = match p.welcome.step {
+        .Key => 0
+        .Try => 1
+        .Done => 2
+    }
+    let skip = nl.chrome.FootKey { what: "Skip", key: "esc" }
+    let keys: Vec<nl.chrome.FootKey> = match p.welcome.step {
+        .Key => {
+            let what = if p.welcome.clash().clear() { "Continue" } else { "Use ${p.welcome.choice.text()} anyway" }
+            [nl.chrome.FootKey { what, key: "↩", main: true }, skip]
+        }
+        .Try => [skip]
+        .Done => [nl.chrome.FootKey { what: "Start searching", key: "↩", main: true }, nl.chrome.close_key()]
+    }
+    nl.chrome.footer(mut v, c, keys) { mut v =>
+        for i in first..3 {
+            let on = i == at
+            let color = if on { c.text.scale_alpha(0.7) } else { c.sub.scale_alpha(0.3) }
+            let st = v.style(ui.Style { corners: .Capsule, bg: .Some(color) })
+            v.rect("dot$i", ui.Box { w: nl.chrome.fixed(if on { 16.0 } else { 6.0 }), h: nl.chrome.fixed(6.0), style: st })
+        }
+        nl.chrome.say_cut(mut v, "count", "${at + 1 - first} of ${3 - first}", nl.chrome.Ink { size: 12.0, color: c.detail() })
+    }
+}
+
+priv fn key_step(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let pad = ui.Insets { left: 28.0, right: 28.0, top: 28.0, bottom: 22.0 }
+    v.row("top", ui.Box { gap: 16.0, align: .Center, pad }) { mut v =>
+        nl.chrome.app_icon(mut v, 56.0)
+        nl.chrome.say(mut v, "title", "Welcome to ${nl.chrome.APP_NAME}", nl.chrome.Ink { size: 22.0, face: ui.FACE_SEMIBOLD, color: c.text })
+    }
+    nl.chrome.hairline(mut v, "line", c)
+    v.col("body", ui.Box { gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 18.0, bottom: 0.0 } }) { mut v =>
+        nl.chrome.heading(mut v, "with", "Open it with", c)
+        v.row("keys", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..nl.keys.ALL.len {
+                let k = nl.keys.ALL[i]
+                nl.chrome.chip(mut v, "key$i", k.text(), k == s.choice, 14.0, c, .Chip(k))
+            }
+            // A key recorded in Settings, when it is the one.
+            if s.choice.preset() is .None { nl.chrome.chip(mut v, "own", s.choice.text(), true, 14.0, c, .Chip(s.choice)) }
+        }
+        status(s, c, mut v)
+        let sure = "No permissions to grant: the shortcut works as it is."
+        nl.chrome.say(mut v, "sure", sure, nl.chrome.Ink { size: 12.0, color: c.sub.scale_alpha(0.7) })
+    }
+}
+
+/// Who else answers the keys, by name, and the one thing that frees them.
+priv fn status(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let clash = s.clash()
+    let keys = s.choice.text()
+    let color = if clash.clear() { c.ok() } else { c.warn() }
+    let names = std.text.join(clash.launchers, " and ")
+    let said = if clash.clear() {
+        "$keys is free on this ${nl.platform.machine()}."
+    } else if clash.system is .Some(who) {
+        if nl.platform.system_shortcuts() { "macOS gives $keys to $who first." } else { "$keys is held by $who." }
+    } else {
+        "$names ${if clash.launchers.len() == 1 { "is" } else { "are" }} running and may answer $keys too."
+    }
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(color.scale_alpha(0.1)) })
+    v.col("status", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("said", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let name = if clash.clear() { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }
+            nl.chrome.symbol(mut v, "symbol", name, 16.0, 14.0, 0u8, color)
+            nl.chrome.say_cut(mut v, "text", said, nl.chrome.Ink { size: 13.0, face: ui.FACE_MEDIUM, color: c.text })
+        }
+        if clash.clear() { return }
+        v.row("fix", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 22.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            // Without the system's table there is no one place to free a key.
+            if clash.system is .Some(_) && !nl.platform.system_shortcuts() {
+                return nl.chrome.say(mut v, "pick", "Pick another key above.", nl.chrome.Ink { size: 12.0, color: c.detail() })
+            }
+            let label = if clash.system is .Some(_) { "Open Keyboard Shortcuts" } else { "Quit ${clash.launchers[0]}" }
+            let b = v.style(ui.Style { radius: 7.0, bg: .Some(c.sel), border: .Some(c.rim), border_w: 1.0 })
+            v.row("button", ui.Box { w: .Hug, h: nl.chrome.fixed(26.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: b }) { mut v =>
+                nl.chrome.say(mut v, "label", label, nl.chrome.Ink { size: 12.0, face: ui.FACE_SEMIBOLD, color: c.text })
+            }
+            v.on_click(.Fix)
+            nl.chrome.say(mut v, "or", "or pick another key above", nl.chrome.Ink { size: 12.0, color: c.detail() })
+        }
+    }
+}
+
+priv fn try_step(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.col("try", ui.Box { gap: 18.0, align: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: 34.0, bottom: 0.0 } }) { mut v =>
+        v.row("caps", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            for held in s.choice.held() {
+                big_cap(held, s.reopened, c, mut v)
+                nl.chrome.say(mut v, "plus-$held", "+", nl.chrome.Ink { size: 20.0, face: ui.FACE_MEDIUM, color: c.sub.scale_alpha(0.6) })
+            }
+            big_cap(s.choice.key(), s.reopened, c, mut v)
+        }
+        let press = nl.chrome.Ink { size: 20.0, face: ui.FACE_SEMIBOLD, color: c.text }
+        nl.chrome.say(mut v, "press", "Press ${s.choice.text()} now", press)
+        let what = "It closes. Press it again and it comes back, from any app."
+        nl.chrome.say(mut v, "what", what, nl.chrome.Ink { color: c.sub })
+        v.row("ticks", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+            tick("Closed", s.closed, c, mut v)
+            tick("Back again", s.reopened, c, mut v)
+        }
+    }
+}
+
+priv fn big_cap(legend: str, lit: bool, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let st = v.style(ui.Style {
+        radius: 14.0,
+        bg: .Some(if lit { c.text.scale_alpha(0.22) } else { c.tile }),
+        border: .Some(if lit { c.text.scale_alpha(0.45) } else { c.rim }),
+        border_w: 1.0,
+        animate: true,
+    })
+    let wide = legend == "Space"
+    v.row(legend, ui.Box { w: .Hug, min_w: if wide { 180.0 } else { 68.0 }, h: nl.chrome.fixed(64.0), align: .Center, justify: .Center, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+        nl.chrome.say(mut v, "legend", legend, nl.chrome.Ink { size: if legend.len() > 3 { 18.0 } else { 26.0 }, face: ui.FACE_MEDIUM, color: c.text })
+    }
+}
+
+priv fn tick(what: str, on: bool, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { c.ok().scale_alpha(0.16) } else { c.tile }) })
+    v.row(what, ui.Box { w: .Hug, h: nl.chrome.fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        let name = if on { "checkmark.circle.fill" } else { "circle" }
+        nl.chrome.symbol(mut v, "symbol", name, 15.0, 13.0, 0u8, if on { c.ok() } else { c.sub.scale_alpha(0.6) })
+        nl.chrome.say(mut v, "text", what, nl.chrome.Ink { size: 12.5, face: ui.FACE_MEDIUM, color: if on { c.text } else { c.sub } })
+    }
+}
+
+priv fn done_step(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    v.col("top", ui.Box { gap: 4.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 16.0 } }) { mut v =>
+        nl.chrome.say(mut v, "set", "You're set.", nl.chrome.Ink { size: 22.0, face: ui.FACE_SEMIBOLD, color: c.text })
+        let what = "${p.choice.text()} opens it anywhere. Start with one of these:"
+        nl.chrome.say(mut v, "what", what, nl.chrome.Ink { color: c.sub })
+    }
+    v.col("examples", ui.Box { gap: 2.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        let list = examples()
+        for i in 0..list.len() {
+            let (query, what, icon) = list[i]
+            let st = v.style(ui.Style { radius: 10.0, hover_bg: .Some(c.sel) })
+            v.row_ix(i, ui.Box { h: nl.chrome.fixed(nl.chrome.ROW_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+                nl.chrome.tile(mut v, c, icon)
+                nl.chrome.say(mut v, "query", query, nl.chrome.Ink { face: ui.FACE_MONO, color: c.text })
+                nl.chrome.say_cut(mut v, "what", what, nl.chrome.Ink { size: 12.0, color: c.detail() })
+                nl.chrome.say(mut v, "key", "${nl.platform.modifier()}${i + 1}", nl.chrome.Ink { size: 12.0, face: ui.FACE_MEDIUM, color: c.hint() })
+            }
+            v.on_click(.Pick(i))
+        }
+    }
+    v.col("home", ui.Box { gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 16.0, bottom: 0.0 } }) { mut v =>
+        let where = if nl.platform.tray() { ". It also lives in your menu bar." } else { " at the bottom of the panel." }
+        let said = "Settings are on ${nl.platform.modifier()}, and the gear$where"
+        nl.chrome.say(mut v, "where", said, nl.chrome.Ink { size: 12.5, color: c.sub })
+        if nl.platform.login_ui() {
+            v.row("login", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                nl.settings_screen.mark(p.switches.login, c, mut v)
+                nl.chrome.say(mut v, "text", "Open ${nl.chrome.APP_NAME} when you log in", nl.chrome.Ink { size: 13.0, color: c.text })
+            }
+            v.on_click(.Flip(.Login))
+        }
+    }
+}

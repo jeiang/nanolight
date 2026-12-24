@@ -1,0 +1,236 @@
+/// The panel's state, and what each key, click and answer does to it. It draws
+/// nothing (nl.view does) and touches no system: what it wants done on this
+/// computer it leaves in `asks`, which the app does once the message is
+/// handled.
+namespace nl.panel
+
+/// Which screen is up: the rows, or one in their place.
+@derive(Eq)
+pub enum Screen {
+    Rows
+    /// A search's page over the rows, shown for the words as they were then.
+    Page { url: str, words: str }
+    Settings
+    Clipboard
+    Script
+    Welcome
+}
+
+pub fn Screen.kind(s: Screen) -> nl.screen.Kind {
+    match s {
+        .Rows => .Rows
+        .Page { .. } => .Preview
+        .Settings => .Settings
+        .Clipboard => .Clipboard
+        .Script => .Script
+        .Welcome => .Welcome
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Key {
+    Up
+    Down
+    Left
+    Right
+    /// Return, and with ⌘ (Ctrl on a PC).
+    Enter
+    CmdEnter
+    Tab
+    Escape
+    Space
+    /// ⌘1…⌘9, from 0.
+    Number(u64)
+    Settings
+    Delete
+    Actions
+}
+
+pub enum Msg {
+    /// The panel's own field: the query, or the words Clipboard History is searched for.
+    Edit(ui.FieldChange)
+    Key(Key)
+    /// A row, an action or an example clicked.
+    Pick(u64)
+    Back
+    Settings
+    Theme(nl.palette.Theme)
+    Chip(nl.keys.Choice)
+    Record
+    Flip(nl.toggles.Toggle)
+    Press(nl.settings_screen.Button)
+    /// A script argument typed into, or picked.
+    Fill { slot: u64, change: ui.FieldChange }
+    Choose { slot: u64, value: str }
+    /// The welcome's one thing that frees the key.
+    Fix
+}
+
+/// What the panel wants done.
+pub enum Ask {
+    Hide
+    /// An address, for the browser or System Settings.
+    OpenUrl(str)
+    /// An app, a file or a folder.
+    OpenPath(str)
+    /// The folder script commands are kept in.
+    OpenScripts
+    /// Shows a search's page over the rows, or takes it away.
+    Page(Option<str>)
+    /// Google's completions of the words, answered through `answered`.
+    Complete(str)
+    /// Files for the words, answered through `files_found`.
+    Files(str)
+    Rates
+    CopyText(str)
+    /// A system command's program.
+    Command(Vec<str>)
+    Run(nl.script_screen.Program)
+    StopScript
+    /// A clipboard entry written, and pasted where that can be done.
+    Paste(nl.clipboard.Content)
+    CopyEntry(nl.clipboard.Content)
+    UseKey(nl.keys.Choice)
+    /// Starts or stops recording a key: the next one pressed is `recorded`.
+    Record(bool)
+    Switched { toggle: nl.toggles.Toggle, on: bool }
+    Tint(nl.palette.Theme)
+    /// This computer's settings changed: other machines hear of it.
+    Sync
+    CheckUpdates
+    RestartToUpdate
+    /// Who holds the keys, answered through `welcome.holders`.
+    LookAtKeys
+    FreeKey(nl.shortcut_clash.Clash)
+    Quit
+}
+
+/// The switches as they are now, each its owner's word.
+@derive(Copy)
+pub struct Switches {
+    suggest: bool = true
+    files: bool = false
+    browser: bool = false
+    login: bool = false
+    menu_bar: bool = true
+    clipboard: bool = false
+}
+
+pub fn Switches.get(s: Switches, t: nl.toggles.Toggle) -> bool {
+    match t {
+        .Suggest => s.suggest
+        .Files => s.files
+        .Browser => s.browser
+        .Login => s.login
+        .MenuBar => s.menu_bar
+        .Clipboard => s.clipboard
+    }
+}
+
+pub fn Switches.set(mut s: Switches, t: nl.toggles.Toggle, on: bool) {
+    match t {
+        .Suggest => { s.suggest = on }
+        .Files => { s.files = on }
+        .Browser => { s.browser = on }
+        .Login => { s.login = on }
+        .MenuBar => { s.menu_bar = on }
+        .Clipboard => { s.clipboard = on }
+    }
+}
+
+/// The app's words for Settings: how syncing goes, the version, and a newer
+/// one waiting.
+pub struct About { sync: str = "", version: str = "", ready: Option<str> = .None }
+
+pub struct Panel {
+    home: str = ""
+    /// Unix seconds, kept by the app.
+    now: i64 = 0
+    dark: bool = true
+    theme: nl.palette.Theme = .System
+    asks: Vec<Ask> = []
+
+    // What rows are listed from.
+    index: nl.launchers.Index = nl.launchers.Index {}
+    tally: nl.launchers.Tally = nl.launchers.Tally {}
+    starters: Vec<str> = []
+    panes: Vec<nl.settings_panes.Pane> = []
+    commands: Vec<nl.commands.Command> = []
+    /// From config.toml or sync; empty for the built-in ones (`links`).
+    quicklinks: Vec<nl.web.Quicklink> = []
+    found: nl.files.List = nl.files.List {}
+    completions: Vec<str> = []
+    cache: nl.suggest.Cache = nl.suggest.Cache {}
+    rates: Option<nl.rates_table.Rates> = .None
+    rates_failed: bool = false
+
+    query: ui.TextField = ui.TextField {}
+    res: nl.results.Results = nl.results.Results {}
+    sel: u64 = 0
+    /// Counts the lists built: in a new one the highlight is in place at once
+    /// instead of sliding there.
+    list_gen: u64 = 0
+    /// The rows' height, kept while Google is asked about the words typed; 0
+    /// when it isn't: the panel doesn't shrink and grow with every key.
+    held_h: f32 = 0.0
+    /// The query is as the panel was shown with it, all selected: no
+    /// completion after it yet.
+    revealed: bool = false
+    /// The answer last taken, what this query carries on from, and the text
+    /// put in the field by taking one.
+    last: Option<nl.answer_memory.Last> = .None
+    base: Option<nl.answer_memory.Last> = .None
+    carried: Option<str> = .None
+    /// The answer was just copied: its card says so for a while.
+    copied: bool = false
+    /// Said in the footer in place of the name, if set.
+    note: str = ""
+
+    screen: Screen = .Rows
+    away: nl.screen.Away = nl.screen.Away {}
+    switches: Switches = Switches {}
+    /// The key that opens the panel.
+    choice: nl.keys.Choice = nl.keys.CMD_SPACE
+    about: About = About {}
+    settings: nl.settings_screen.State = nl.settings_screen.State {}
+    clips: nl.clipboard_screen.State = nl.clipboard_screen.State {}
+    script: nl.script_screen.State = nl.script_screen.State {}
+    welcome: nl.welcome_screen.State = nl.welcome_screen.State {}
+}
+
+/// The text without the blanks at either end, those a paste brings included.
+pub fn Panel.words(p: Panel) -> view str { nl.text.words(p.query.value) }
+
+/// The quicklinks listed under the apps.
+pub fn Panel.links(p: Panel) -> Vec<nl.web.Quicklink> {
+    if p.quicklinks.is_empty() { nl.web.default_quicklinks() } else { p.quicklinks.clone() }
+}
+
+pub fn Panel.selected(p: Panel) -> Option<view nl.results.Row> { p.res.rows.get_view(p.sel) }
+
+/// How tall the panel is.
+pub fn Panel.height(p: Panel) -> f32 {
+    let h = match p.screen {
+        .Rows => std.num.max(p.rows_height(), p.held_h)
+        .Page { .. } => nl.chrome.MAX_HEIGHT
+        .Settings => nl.settings_screen.height(p.clips.store is .Some(_))
+        .Clipboard => nl.clipboard_screen.HEIGHT
+        .Script => nl.script_screen.height(p.script)
+        .Welcome => nl.welcome_screen.height(p.welcome)
+    }
+    std.num.min(h, nl.chrome.MAX_HEIGHT)
+}
+
+pub fn Panel.rows_height(p: Panel) -> f32 {
+    let h = nl.chrome.HEADER_H + nl.chrome.FOOTER_H + 1.0
+    if p.res.rows.is_empty() { return h }
+    h += 1.0 + nl.chrome.LIST_PAD * 2.0
+    for i in 0..p.res.rows.len() {
+        h += row_height(p.res.rows[i].kind)
+        if p.res.section(i) is .Some(_) { h += nl.chrome.SECTION_H }
+    }
+    h
+}
+
+/// A row's height: the answer's card is taller.
+pub fn row_height(k: nl.results.Kind) -> f32 { if k == .Calc { nl.chrome.CARD_H } else { nl.chrome.ROW_H } }
