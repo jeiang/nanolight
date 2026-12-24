@@ -15,9 +15,9 @@ static uint64_t blob_of(int64_t code, NSString *s) {
     return blob(code, d.bytes, d.length);
 }
 
-static void tell_text(int64_t kind, NSString *s) {
+static void happened_text(int64_t kind, NSString *s) {
     NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
-    tell(kind, d.bytes, d.length);
+    happened(kind, d.bytes, d.length);
 }
 
 // ----- values kept -----
@@ -165,10 +165,10 @@ static NSEvent *page_key(NSEvent *e) {
     if (!page || page.hidden) return e;
     BOOL cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
     if (e.keyCode == kVK_Escape) {
-        tell(NL_ESCAPE, NULL, 0);
+        happened(NL_ESCAPE, NULL, 0);
     } else if (cmd && (e.keyCode == kVK_Return || e.keyCode == kVK_ANSI_KeypadEnter)) {
         NSString *now = page.URL.absoluteString;
-        tell_text(NL_OPEN_OUT, [now hasPrefix:@"http"] ? now : @"");
+        happened_text(NL_OPEN_OUT, [now hasPrefix:@"http"] ? now : @"");
     } else if (cmd && e.keyCode == kVK_ANSI_LeftBracket) {
         [page goBack];
     } else {
@@ -235,7 +235,7 @@ static OSStatus hotkey_pressed(EventHandlerCallRef next, EventRef e, void *user)
     EventHotKeyID id;
     if (GetEventParameter(e, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof id, NULL, &id) != noErr
         || id.signature != 'nsPL') return eventNotHandledErr;
-    tell(NL_HOTKEY, NULL, 0);
+    happened(NL_HOTKEY, NULL, 0);
     return noErr;
 }
 
@@ -293,7 +293,7 @@ uint32_t nl_record(uint32_t on) {
         UTF32Char c = plain.length > 0 ? [plain characterAtIndex:0] : 0;
         if (plain.length > 1 && CFStringIsSurrogateHighCharacter((UniChar)c))
             c = CFStringGetLongCharacterForSurrogatePair((UniChar)c, [plain characterAtIndex:1]);
-        tell_text(NL_RECORDED, [NSString stringWithFormat:@"%u %lu %u", e.keyCode, (unsigned long)e.modifierFlags, c]);
+        happened_text(NL_RECORDED, [NSString stringWithFormat:@"%u %lu %u", e.keyCode, (unsigned long)e.modifierFlags, c]);
         return nil;
     }];
     return monitor != nil;
@@ -343,7 +343,7 @@ void nl_system_key_off(uint32_t id) {
 @interface NLMenu : NSObject
 @end
 @implementation NLMenu
-- (void)chosen:(NSMenuItem *)item { tell_text(NL_MENU, item.representedObject); }
+- (void)chosen:(NSMenuItem *)item { happened_text(NL_MENU, item.representedObject); }
 @end
 
 void nl_tray(uint32_t shown, const uint8_t *symbol, size_t symbol_len, const uint8_t *menu, size_t menu_len) {
@@ -502,7 +502,7 @@ uint32_t nl_clip_watch(uint32_t on) {
         NSInteger now = NSPasteboard.generalPasteboard.changeCount;
         if (now == clip_seen) return;
         clip_seen = now;
-        tell(NL_COPIED, NULL, 0);
+        happened(NL_COPIED, NULL, 0);
     }];
     clip_timer.tolerance = 0.1;
     [NSRunLoop.mainRunLoop addTimer:clip_timer forMode:NSRunLoopCommonModes];

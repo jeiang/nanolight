@@ -19,6 +19,12 @@ Package {
             c_flags: ["-fobjc-arc"]
             frameworks: ["Carbon", "Cocoa", "ServiceManagement", "WebKit"]
         }
+        windows: Link {
+            c_sources: ["native/win.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32", "shell32", "ole32", "gdi32", "advapi32", "winhttp"]
+        }
         linux: Link {
             c_sources: ["native/linux.c"]
             include_dirs: ["native"]

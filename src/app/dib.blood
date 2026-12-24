@@ -1,0 +1,116 @@
+/// Windows' images on the clipboard: device-independent bitmaps, 24 or 32 bits
+/// a pixel and uncompressed, which is what programs put there.
+namespace nl.dib
+
+/// The most pixels taken in: a bitmap can claim any size.
+const MAX_PIXELS: u64 = 64 * 1024 * 1024
+
+priv fn u16_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+priv fn u32_at(b: [u8], at: u64) -> u32 { u16_at(b, at) | (u16_at(b, at + 2) << 16) }
+
+/// Its pixels; none for one that is damaged, too large or of another kind.
+/// Its transparency counts only where its header says there is some.
+pub fn read(b: [u8]) -> Option<image.Image> {
+    if b.len() < 40 { return .None }
+    let header = u32_at(b, 0).to_u64()
+    if header < 40 || header > b.len() { return .None }
+    let width = u32_at(b, 4).to_u64()
+    // Rows from the bottom, unless the height is negative.
+    let tall = u32_at(b, 8).to_u64()
+    let down = tall >= 0x80000000
+    let height = if down { 0x100000000 - tall } else { tall }
+    if width == 0 || height == 0 || width >= 0x80000000 || height >= 0x80000000 || width * height > MAX_PIXELS { return .None }
+    let bits = u16_at(b, 14).to_u64()
+    let packed = u32_at(b, 16)
+    if (bits != 24 && bits != 32) || (packed != 0 && packed != 3) { return .None }
+    let start = header
+    let clear = false
+    if packed == 3 {
+        // Blue, green, red in that order, as nearly all are.
+        if bits != 32 || b.len() < 56 || u32_at(b, 40) != 0xff0000 || u32_at(b, 44) != 0xff00 || u32_at(b, 48) != 0xff { return .None }
+        clear = header >= 56 && u32_at(b, 52) == 0xff000000
+        if header == 40 { start += 12 }
+    }
+    let stride = (width * bits + 31) / 32 * 4
+    if start > b.len() || b.len() - start < stride * height { return .None }
+    let step = bits / 8
+    // Some say they have transparency, and leave it all 0.
+    let seen = false
+    if clear {
+        for i in 0..width * height { seen = seen || b[start + i * 4 + 3] != 0 }
+    }
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        let row = start + (if down { y } else { height - 1 - y }) * stride
+        for x in 0..width {
+            let at = row + x * step
+            pixels.push(b[at + 2])
+            pixels.push(b[at + 1])
+            pixels.push(b[at])
+            pixels.push(if seen { b[at + 3] } else { 255 })
+        }
+    }
+    .Some(image.Image { w: width.to_u32(), h: height.to_u32(), pixels })
+}
+
+/// `i` as a bitmap of 32 bits a pixel, its rows from the bottom. What is
+/// transparent is laid over white: those who read one don't look at that.
+pub fn write(i: image.Image) -> Vec<u8> {
+    let (w, h) = (i.w.to_u64(), i.h.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(40 + w * h * 4)
+    for n in [40u32, i.w, i.h, 1 | (32 << 16), 0, 0, 0, 0, 0, 0] {
+        for k in 0..4u32 { out.push(((n >> (k * 8)) & 255).to_u8()) }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((h - 1 - y) * w + x) * 4
+            let a = i.pixels[at + 3].to_u32()
+            for c in 0..3u64 { out.push(((i.pixels[at + 2 - c].to_u32() * a + 255 * (255 - a) + 127) / 255).to_u8()) }
+            out.push(255)
+        }
+    }
+    out
+}
+
+priv fn header(w: u32, h: u32, bits: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [40u32, w, h, 1 | (bits << 16), 0, 0, 0, 0, 0, 0] {
+        for k in 0..4u32 { out.push(((n >> (k * 8)) & 255).to_u8()) }
+    }
+    out
+}
+
+test "a bitmap of 24 bits, its rows from the bottom and filled up to four bytes" {
+    let b = header(2, 2, 24)
+    // Red, green; above them blue, white.
+    for x in [0u8, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0] { b.push(x) }
+    let .Some(i) = read(b.view_of()) else { assert false; return }
+    assert i.w == 2 && i.h == 2
+    assert i.pixels == [0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255]
+}
+
+test "32 bits are opaque unless the header says otherwise" {
+    let plain = header(1, 0xffffffff, 32)
+    for x in [10u8, 20, 30, 0] { plain.push(x) }
+    assert read(plain.view_of()) is .Some(i) && i.pixels == [30, 20, 10, 255]
+    let v5 = header(1, 1, 32)
+    v5[0] = 124
+    v5[16] = 3
+    for n in [0xff0000u32, 0xff00, 0xff, 0xff000000] {
+        for k in 0..4u32 { v5.push(((n >> (k * 8)) & 255).to_u8()) }
+    }
+    while v5.len() < 124 { v5.push(0) }
+    for x in [0u8, 0, 100, 128] { v5.push(x) }
+    assert read(v5.view_of()) is .Some(i) && i.pixels == [100, 0, 0, 128]
+}
+
+test "a damaged bitmap, or one of another kind, is refused" {
+    assert read(header(2, 2, 24).view_of()) is .None && read(header(1, 1, 8).view_of()) is .None
+    assert read(header(0xffff, 0xffff, 32).view_of()) is .None && read([1, 2, 3]) is .None
+}
+
+test "an image goes there and back, over white" {
+    let i = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 255, 0] }
+    let b = write(i)
+    assert b.len() == 48 && read(b.view_of()) is .Some(back) && back.pixels == [255, 0, 0, 255, 255, 255, 255, 255]
+}

@@ -248,6 +248,12 @@ pub fn copied(excluded: |str| -> bool) -> Option<nl.clipboard.Item> needs { Os, 
             let (width, height) = nl.clipboard.png_size(b.bytes.view_of()) ?? (0, 0)
             .Some(nl.clipboard.Item { kind: .Image, png: b.bytes, width, height, source })
         }
+        5 => {
+            let png = (try image.png_encode(nl.dib.read(b.bytes.view_of())?)).ok()?
+            let (width, height) = nl.clipboard.png_size(png.view_of()) ?? (0, 0)
+            if png.len() > nl.clipboard.Kind.Image.cap() { return .None }
+            .Some(nl.clipboard.Item { kind: .Image, png, width, height, source })
+        }
         4 => {
             std.Log.info("clipboard: a copy was not kept: too large")
             .None
@@ -261,6 +267,10 @@ pub fn copy(c: nl.clipboard.Content) -> bool needs { Os } {
     match c {
         .Text { text } => Os.clip_write(1, raw(text).view_of()) == 1
         .File { paths } => Os.clip_write(2, raw(paths).view_of()) == 1
-        .Image { png } => Os.clip_write(3, png.view_of()) == 1
+        .Image { png } => {
+            if !nl.platform.windows() { return Os.clip_write(3, png.view_of()) == 1 }
+            let .Some(i) = (try image.decode(png.view_of(), image.Caps.default())).ok() else { return false }
+            Os.clip_write(5, nl.dib.write(i).view_of()) == 1
+        }
     }
 }

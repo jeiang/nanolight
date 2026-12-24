@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <fontconfig/fontconfig.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -225,8 +226,8 @@ static void *listening(void *arg) {
         char line[17] = "";
         ssize_t n = read(fd, line, sizeof line - 1);
         close(fd);
-        if (n > 0 && !strncmp(line, "toggle", 6)) tell(NL_TOGGLE, NULL, 0);
-        if (n > 0 && !strncmp(line, "quit", 4)) tell(NL_QUIT, NULL, 0);
+        if (n > 0 && !strncmp(line, "toggle", 6)) happened(NL_TOGGLE, NULL, 0);
+        if (n > 0 && !strncmp(line, "quit", 4)) happened(NL_QUIT, NULL, 0);
     }
 }
 
@@ -288,7 +289,7 @@ static void clip_changed(const char *source) {
     if (clip.ready) nl_blob_take(clip.ready, NULL, 0);
     clip.ready = 0;
     pthread_mutex_unlock(&clip.lock);
-    if (atomic_load(&clip_on)) tell(NL_COPIED, NULL, 0);
+    if (atomic_load(&clip_on)) happened(NL_COPIED, NULL, 0);
 }
 
 uint64_t nl_clip_source(void) {
@@ -478,7 +479,7 @@ static void clip_was_read(uint64_t copy, bool concealed) {
     clip.ready = copy;
     clip.concealed = concealed;
     pthread_mutex_unlock(&clip.lock);
-    if (atomic_load(&clip_on)) tell(NL_COPIED, NULL, 0);
+    if (atomic_load(&clip_on)) happened(NL_COPIED, NULL, 0);
 }
 
 static void drain(int fd) {
@@ -985,7 +986,7 @@ static void x_active_changed(void) {
     xcb_get_property_reply_t *r = xcb_get_property_reply(x, xcb_get_property(x, 0, x_root, active_window, XCB_ATOM_WINDOW, 0, 1), NULL);
     // None for a moment, while the focus goes from one to the next.
     xcb_window_t w = r && r->value_len == 1 ? *(xcb_window_t *)xcb_get_property_value(r) : 0;
-    if (w && w != x_panel) tell(NL_LOST_KEYS, NULL, 0);
+    if (w && w != x_panel) happened(NL_LOST_KEYS, NULL, 0);
     free(r);
 }
 
@@ -999,7 +1000,7 @@ static void x_event(const xcb_generic_event_t *e) {
         xcb_timestamp_t at = ((const xcb_key_press_event_t *)e)->time;
         if (at == released) return;
         x_pressed_at = at;
-        tell(NL_HOTKEY, NULL, 0);
+        happened(NL_HOTKEY, NULL, 0);
     } else if (type == XCB_PROPERTY_NOTIFY && ((const xcb_property_notify_event_t *)e)->window == x_root) {
         if (((const xcb_property_notify_event_t *)e)->atom == active_window) x_active_changed();
     } else if (type == XCB_SELECTION_REQUEST) {

@@ -115,14 +115,15 @@ uint64_t nl_running(void);
 void nl_quit_app(const uint8_t *bundle, size_t bundle_len);
 
 // ----- the clipboard -----
-enum { NL_NOTHING = 0, NL_TEXT = 1, NL_FILES = 2, NL_IMAGE = 3, NL_TOO_LARGE = 4 };
+enum { NL_NOTHING = 0, NL_TEXT = 1, NL_FILES = 2, NL_IMAGE = 3, NL_TOO_LARGE = 4, NL_DIB = 5 };
 // Starts and stops telling of copies (NL_COPIED).
 enum { NL_NOT_WATCHING = 0, NL_WATCHING = 1, NL_NO_DATA_CONTROL = 2 };
 uint32_t nl_clip_watch(uint32_t on);
 // The app the copy came from, and whether it is concealed.
 uint64_t nl_clip_source(void);
 // Its kind, and the text, the files' paths one a line (on Linux the
-// text/uri-list that names them), or the image as PNG. 0 when it is still to
+// text/uri-list that names them), or the image as PNG (on Windows as a
+// device-independent bitmap, written so too). 0 when it is still to
 // be read: NL_COPIED then comes again.
 uint64_t nl_clip_read(uint64_t max_text, uint64_t max_files, uint64_t max_image);
 uint32_t nl_clip_write(uint32_t kind, const uint8_t *bytes, size_t len);

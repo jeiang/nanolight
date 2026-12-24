@@ -1,6 +1,5 @@
 // The bytes and events every system's file hands back (nl_native.h).
 #include "nl_native.h"
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,40 +53,43 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 // A kind of our own, which ui passes over.
 #define NL_WAKE_KIND 0x4e4c
 
-static pthread_mutex_t events_lock = PTHREAD_MUTEX_INITIALIZER;
+// Held for a few instructions at a time.
+static atomic_flag events_held = ATOMIC_FLAG_INIT;
+static void events_lock(void) { while (atomic_flag_test_and_set_explicit(&events_held, memory_order_acquire)) {} }
+static void events_unlock(void) { atomic_flag_clear_explicit(&events_held, memory_order_release); }
 static Blob *events_first, *events_last;
 static uint64_t wake_host;
 
 void nl_wake(uint64_t host) {
-    pthread_mutex_lock(&events_lock);
+    events_lock();
     wake_host = host;
-    pthread_mutex_unlock(&events_lock);
+    events_unlock();
 }
 
-static void tell(int64_t kind, const void *bytes, size_t len) {
+static void happened(int64_t kind, const void *bytes, size_t len) {
     Blob *b = (Blob *)(uintptr_t)blob(kind, bytes, len);
     if (!b) return;
-    pthread_mutex_lock(&events_lock);
+    events_lock();
     if (events_last) events_last->next = b; else events_first = b;
     events_last = b;
-    pthread_mutex_unlock(&events_lock);
+    events_unlock();
     nl_ring();
 }
 
 void nl_ring(void) {
-    pthread_mutex_lock(&events_lock);
+    events_lock();
     uint64_t host = wake_host;
-    pthread_mutex_unlock(&events_lock);
+    events_unlock();
     if (host) blood_ui_post_event(host, NL_WAKE_KIND, 0, 0, 0);
 }
 
 uint64_t nl_next_event(void) {
-    pthread_mutex_lock(&events_lock);
+    events_lock();
     Blob *b = events_first;
     if (b) {
         events_first = b->next;
         if (!events_first) events_last = NULL;
     }
-    pthread_mutex_unlock(&events_lock);
+    events_unlock();
     return (uint64_t)(uintptr_t)b;
 }
