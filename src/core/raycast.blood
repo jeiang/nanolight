@@ -1,0 +1,109 @@
+/// What a script command's screen shows, as its runner builds it: the
+/// arguments' form or a detail (its output, or a question).
+namespace nl.raycast
+
+/// A script declares at most three arguments (`@raycast.argument1` to
+/// `@raycast.argument3`), and its form has a field for each.
+pub const MAX_ARGS: u64 = 3
+
+@derive(Copy, Eq)
+pub enum Action { Run, Again, Copy }
+
+pub fn Action.title(a: Action) -> str {
+    match a {
+        .Run => "Run"
+        .Again => "Run Again"
+        .Copy => "Copy Output"
+    }
+}
+
+/// A script's argument types; a password is typed but not shown.
+@derive(Copy, Eq)
+pub enum FieldKind { Text, Password, Dropdown }
+
+/// One of the script's arguments.
+pub struct Field {
+    /// Which argument: 0 for `@raycast.argument1`.
+    slot: u64
+    kind: FieldKind = .Text
+    title: str
+    placeholder: str = ""
+    value: str = ""
+    options: Vec<nl.script_commands.Choice> = []
+}
+
+pub enum Body {
+    /// A heading and lines, from Markdown (`plain`).
+    Text(str)
+    /// Lines as printed, monospaced.
+    Output(str)
+}
+
+/// A view's actions are in key order: Return runs the first, ⌘↩ the second
+/// (a form's ⌘↩ submits it with its first, as Raycast's does). The rest are
+/// only in the actions list.
+pub enum View {
+    /// The arguments, asked for before a run.
+    Form { title: str, fields: Vec<Field>, actions: Vec<Action> }
+    /// A script's output, or a question about it ("Run X?"). `loading`: still running.
+    Detail { title: str, body: Body, loading: bool = false, actions: Vec<Action> = [] }
+}
+
+pub fn View.title(v: View) -> view str {
+    match v {
+        .Form { title, .. } => title[..]
+        .Detail { title, .. } => title[..]
+    }
+}
+
+pub fn View.actions(v: View) -> [Action] {
+    match v {
+        .Form { actions, .. } => actions.view_of()
+        .Detail { actions, .. } => actions.view_of()
+    }
+}
+
+/// Markdown as plain lines for the panel: headings, emphasis and code
+/// marks dropped, images left out, links as their words.
+pub fn plain(md: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let line_start = true
+    while i < md.len() {
+        if line_start {
+            while i < md.len() && (md.byte(i) == '#' || (md.byte(i) == '>' && (i + 1 >= md.len() || md.byte(i + 1) == ' '))) {
+                i += 1
+            }
+            while i < md.len() && md.byte(i) == ' ' && out.len() > 0 { i += 1 }
+            line_start = false
+            continue
+        }
+        let c = md.byte(i)
+        if std.text.matches_at(md, i, "![") {
+            i = (md.find_from(")", i) ?? md.len()) + 1
+            continue
+        }
+        if c == '[' {
+            // [words](href): the words.
+            if (try md.find_from("](", i)).ok() is .Some(rb) {
+                out.push_str(md[i + 1..rb])
+                i = (md.find_from(")", rb) ?? md.len()) + 1
+                continue
+            }
+        }
+        if c == '*' || c == '`' || std.text.matches_at(md, i, "__") {
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        if c == '\n' { line_start = true }
+        i += 1
+    }
+    nl.text.trim(std.text.from_utf8_lossy(out), " \n").to_owned()
+}
+
+test "markdown reads as text" {
+    let md = "# Hello **world**\n![x](y.png)See [docs](https://a.b) and `code`."
+    assert plain(md) == "Hello world\nSee docs and code."
+    assert plain("> é\n## [x") == "é\n[x" && plain("![cut") == ""
+}

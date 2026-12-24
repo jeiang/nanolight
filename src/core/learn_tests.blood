@@ -48,9 +48,8 @@ test "a record is bounded, and one at the bound reloads whole" {
 test "the latest target of at most 64 sources is kept" {
     let l = Learning {}
     for i in 0..MAX_PICKS + 5 {
-        let code = "a"
-        code.push_byte('a' + (i / 26).to_u8())
-        code.push_byte('a' + (i % 26).to_u8())
+        let letters = "abcdefghijklmnopqrstuvwxyz"
+        let code = "a${letters[i / 26..i / 26 + 1]}${letters[i % 26..i % 26 + 1]}"
         l.converted(nl.convert.Pair { from: code, to: "usd" })
     }
     assert l.conversions.len() == MAX_PICKS

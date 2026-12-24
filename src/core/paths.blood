@@ -1,0 +1,62 @@
+/// Paths as typed in the panel and shown in its rows: one starts with `/`
+/// or `~`, and `~` is the home folder.
+namespace nl.paths
+
+pub fn is_path(q: str) -> bool { q.starts_with("/") || q.starts_with("~") }
+
+/// `path` with a leading `~` spelled out; none for `~user` or no home.
+pub fn expand(path: str, home: str) -> Option<str> {
+    if !path.starts_with("~") { return .Some(path.clone()) }
+    if home.is_empty() || (path.len() > 1 && path.byte(1) != '/') { return .None }
+    let out = home.clone()
+    out.push(path[1..])
+    .Some(out)
+}
+
+/// The folder `path` is in: "/" for what is in the root, and for the root.
+pub fn dirname(path: str) -> view str {
+    let end = path.rfind("/") ?? 0
+    path[..if end == 0 && path.starts_with("/") { 1 } else { end }]
+}
+
+/// The last part of `path`; the root is its own.
+pub fn basename(path: str) -> view str {
+    if path == "/" { return path[..] }
+    path[if (try path.rfind("/")).ok() is .Some(i) { i + 1 } else { 0 }..]
+}
+
+/// The folder `path` is in, with `~` for the home folder.
+pub fn parent(path: str, home: str) -> str {
+    let p = dirname(path)
+    if home.is_empty() || !within(p, home) { return p.to_owned() }
+    "~${p[home.len()..]}"
+}
+
+/// Whether `path` is `root` or inside it.
+pub fn within(path: str, root: str) -> bool {
+    path.starts_with(root) && (path.len() == root.len() || root.ends_with("/") || path.byte(root.len()) == '/')
+}
+
+/// Whether one of `path`'s folders (or its name) is `component`, which may
+/// itself span folders ("Library/Caches").
+pub fn has_component(path: str, component: str) -> bool {
+    let from: u64 = 0
+    while (try path.find_from(component, from)).ok() is .Some(i) {
+        let end = i + component.len()
+        if (i == 0 || path.byte(i - 1) == '/') && (end == path.len() || path.byte(end) == '/') { return true }
+        from = i + 1
+        if from >= path.len() { break }
+    }
+    false
+}
+
+test "paths are spelled out, shortened and compared by whole folders" {
+    assert expand("~/Doc", "/Users/me") == .Some("/Users/me/Doc") && expand("~", "/h") == .Some("/h")
+    assert expand("~bob/x", "/h") is .None && expand("~/x", "") is .None && expand("/a", "") == .Some("/a")
+    assert dirname("/a/b") == "/a" && dirname("/a") == "/" && dirname("/") == "/" && dirname("a") == ""
+    assert basename("/a/b") == "b" && basename("/") == "/" && basename("b") == "b"
+    assert parent("/Users/me/x/y", "/Users/me") == "~/x" && parent("/Users/me/x", "/Users/me") == "~"
+    assert parent("/Users/meg/x", "/Users/me") == "/Users/meg"
+    assert within("/a/b", "/a") && within("/a", "/a") && within("/a", "/") && !within("/ab", "/a")
+    assert has_component("/u/Library/Caches/x", "Library/Caches") && !has_component("/u/MyLibrary/x", "Library")
+}

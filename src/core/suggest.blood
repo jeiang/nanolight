@@ -1,0 +1,135 @@
+/// Google's completions for what is typed: the endpoint Firefox uses, no
+/// cookies kept, a short answer or none. Google doesn't publish it as an API,
+/// so a failure only leaves the other rows.
+///
+/// Nothing that reads as an address goes out (a dot, a slash, a colon, an
+/// @: a URL, a host, an email), and an answer counts only for the words it
+/// says it answers. Answers are kept (`Cache`), and while a new one is on
+/// its way the answer to fewer letters stands in for it, cut to what still
+/// begins with what is typed: the rows don't blink at every key.
+namespace nl.suggest
+
+/// At most this many completions are kept and listed.
+pub const MAX_ROWS: u64 = 4
+/// A query or a completion longer than this is left out.
+pub const MAX_LEN: u64 = 120
+pub const MAX_BYTES: u64 = 32768
+/// How long typing pauses before asking: long enough for a burst of keys
+/// to pass, short enough to land while the words are still being read.
+pub const PAUSE_MS: u64 = 90
+
+/// Whether the query's `words` may be sent to Google at all.
+pub fn eligible(words: str) -> bool {
+    if words.len() < 2 || words.len() > MAX_LEN { return false }
+    if nl.text.starts_with_fold(words, "www.") || nl.text.starts_with_fold(words, "localhost") { return false }
+    for i in 0..words.len() {
+        let c = words.byte(i)
+        if c < ' ' || c == 127 || nl.text.has_byte(":@\\/.", c) { return false }
+    }
+    true
+}
+
+/// The address that asks for the completions of `words`.
+pub fn url(words: str) -> str {
+    let out = "https://suggestqueries.google.com/complete/search?client=firefox&q="
+    nl.text.percent_encode(mut out, words, "", true)
+    out
+}
+
+/// `s` as words to compare: ASCII lowered, runs of spaces made one, and
+/// none at either end.
+pub fn plain(s: str) -> str { std.text.join(std.text.ascii_lower_str(s).split_whitespace(), " ") }
+
+/// Google's answer (`["typed", ["completion", …], …]`) as completions of
+/// `typed`; none when it isn't one, or answers other words. The words typed
+/// themselves, repeats, and long ones are left out.
+pub fn decode(body: str, typed: str) -> Option<Vec<str>> {
+    if body.len() > MAX_BYTES { return .None }
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => { return .None } }
+    let .Some(echoed) = doc.root().at(0) else { return .None }
+    let .Some(choices) = doc.root().at(1) else { return .None }
+    let asked = plain(typed)
+    if plain(echoed.as_str() ?? "") != asked || !echoed.is_str() || !choices.is_array() { return .None }
+    let out: Vec<str> = []
+    let seen: Vec<str> = [asked]
+    let elems = choices.elems()
+    while elems.next(choices) is .Some(choice) && out.len() < MAX_ROWS {
+        let .Some(said) = choice.as_str() else { continue }
+        let text = nl.text.words(said).to_owned()
+        let key = plain(text)
+        if text.is_empty() || text.len() > MAX_LEN || seen.contains(key) { continue }
+        seen.push(key)
+        out.push(text)
+    }
+    .Some(out)
+}
+
+const SLOTS: u64 = 64
+
+priv struct Answer { key: str, list: Vec<str> }
+
+/// The last answers, by the words they answer, the oldest first.
+pub struct Cache { answers: Vec<Answer> = [] }
+
+/// What to show for the words typed now. `whole`: it is Google's answer to
+/// them, so there is no need to ask.
+pub struct Known { list: Vec<str> = [], whole: bool = false }
+
+pub fn Cache.put(mut c: Cache, typed: str, list: Vec<str>) {
+    let key = plain(typed)
+    c.answers.retain { a => a.key != key }
+    if c.answers.len() == SLOTS { c.answers = c.answers.slice(1, SLOTS) }
+    c.answers.push(Answer { key, list: list.clone() })
+}
+
+/// Google's answer to `typed`, or its answer to fewer of the letters, kept to
+/// what still begins with them.
+pub fn Cache.lookup(c: Cache, typed: str) -> Known {
+    let key = plain(typed)
+    let best: Option<u64> = .None
+    for i in 0..c.answers.len() {
+        let k: view str = c.answers[i].key
+        if k.is_empty() || !key.starts_with(k) { continue }
+        if k.len() == key.len() { return Known { list: c.answers[i].list.clone(), whole: true } }
+        let longer = if best is .Some(b) { k.len() > c.answers[b].key.len() } else { true }
+        if longer { best = .Some(i) }
+    }
+    let .Some(b) = best else { return Known {} }
+    let list: Vec<str> = []
+    for said in c.answers[b].list {
+        let p = plain(said)
+        if p.len() > key.len() && p.starts_with(key) { list.push(said.clone()) }
+    }
+    Known { list }
+}
+
+test "addresses, emails and paths never go out" {
+    assert eligible("liquid glass") && eligible("zig") && eligible("caf\u{e9}")
+    for q in ["z", "github.com", "www.zig", "localhost 3000", "me@x", "a/b", "http://x", "c:\\x", "tab\there"] {
+        assert !eligible(q)
+    }
+    assert !eligible("a".repeat(MAX_LEN + 1))
+    assert url("liquid gl & co") == "https://suggestqueries.google.com/complete/search?client=firefox&q=liquid+gl+%26+co"
+}
+
+test "an answer counts only for the words it answers" {
+    let body = r#"["liquid gl",["liquid glass","Liquid  Gl","liquid glass","liquid glue","liquid glass apple","liquid glass ui","liquid glucose"],[],{"google:suggestsubtypes":[[512]]}]"#
+    // Itself and the repeat left out, four kept.
+    assert decode(body, "Liquid  GL") == .Some(["liquid glass", "liquid glue", "liquid glass apple", "liquid glass ui"])
+    assert decode(body, "liquid") is .None && decode("<html>", "liquid gl") is .None
+    assert decode(r#"["x"]"#, "x") is .None && decode(r#"[1,[]]"#, "") is .None
+    assert decode(r#"["caf",["caf\u00e9"]]"#, "caf") == .Some(["café"])
+}
+
+test "a shorter answer stands in, cut to what still fits" {
+    let c = Cache {}
+    let said: Vec<str> = ["liquid glass", "liquid glue", "liquid glass apple"]
+    c.put("liquid gl", said)
+    assert c.lookup("Liquid GL").whole && c.lookup("Liquid GL").list.len() == 3
+    let fewer = c.lookup("liquid gla")
+    assert !fewer.whole && fewer.list == ["liquid glass", "liquid glass apple"]
+    assert c.lookup("pizza").list.is_empty()
+    // Full: the oldest answer goes.
+    for i in 0..SLOTS { c.put("q$i", said) }
+    assert c.lookup("liquid gl").list.is_empty() && c.lookup("q63").whole
+}

@@ -1,0 +1,124 @@
+/// System Settings' panes, found by name or by what people call them
+/// ("login items", "wifi", "dark mode"), and opened at the pane. Mac only.
+/// Each is the pane's settings extension; one this Mac doesn't have (Touch
+/// ID on a Mac without it, a pane newer than its macOS) is never listed.
+namespace nl.settings_panes
+
+pub struct Pane {
+    name: str
+    /// The extension's bundle id: its address is `URL_PREFIX` and this.
+    id: str
+    /// Its bundle, without `.appex`, in one of `FOLDERS`.
+    appex: str
+    keywords: Vec<str> = []
+}
+
+const URL_PREFIX: str = "x-apple.systempreferences:"
+
+/// System Settings itself: its icon is each pane's row's.
+pub const APP: str = "/System/Applications/System Settings.app"
+
+/// Where the extensions are: most in the system's folder; General ships inside
+/// System Settings itself before macOS 27.
+pub const FOLDERS: [str; 2] = [
+    "/System/Library/ExtensionKit/Extensions", "/System/Applications/System Settings.app/Contents/PlugIns",
+]
+
+pub fn Pane.url(p: Pane) -> str { "$URL_PREFIX${p.id}" }
+
+/// Keyboard's address, where a key the system holds is freed.
+pub const KEYBOARD_URL: str = "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
+
+pub fn all() -> Vec<Pane> {
+    [
+        Pane { name: "Wi-Fi", id: "com.apple.wifi-settings-extension", appex: "Wi-Fi", keywords: ["wifi", "wireless"] }
+        Pane { name: "Bluetooth", id: "com.apple.BluetoothSettings", appex: "Bluetooth" }
+        Pane { name: "Network", id: "com.apple.Network-Settings.extension", appex: "Network", keywords: ["ethernet", "internet", "firewall", "proxy", "dns"] }
+        Pane { name: "VPN", id: "com.apple.NetworkExtensionSettingsUI.NESettingsUIExtension", appex: "VPN" }
+        Pane { name: "Notifications", id: "com.apple.Notifications-Settings.extension", appex: "NotificationsSettings", keywords: ["alerts", "banners"] }
+        Pane { name: "Sound", id: "com.apple.Sound-Settings.extension", appex: "Sound", keywords: ["volume", "audio", "speakers", "microphone", "output", "input"] }
+        Pane { name: "Focus", id: "com.apple.Focus-Settings.extension", appex: "FocusSettingsExtension", keywords: ["do not disturb", "dnd"] }
+        Pane { name: "Screen Time", id: "com.apple.Screen-Time-Settings.extension", appex: "ScreenTimePreferencesExtension", keywords: ["parental controls", "app limits"] }
+        Pane { name: "General", id: "com.apple.systempreferences.GeneralSettings", appex: "GeneralSettings" }
+        Pane { name: "About", id: "com.apple.SystemProfiler.AboutExtension", appex: "AboutExtension", keywords: ["about this mac", "serial number", "macos version"] }
+        Pane { name: "Software Update", id: "com.apple.Software-Update-Settings.extension", appex: "SoftwareUpdateSettingsExtension", keywords: ["update macos", "upgrade"] }
+        Pane { name: "Storage", id: "com.apple.settings.Storage", appex: "Storage", keywords: ["disk space", "free space"] }
+        Pane { name: "AirDrop & Handoff", id: "com.apple.AirDrop-Handoff-Settings.extension", appex: "AirDropHandoffExtension", keywords: ["airplay receiver", "continuity"] }
+        Pane { name: "Login Items & Extensions", id: "com.apple.LoginItems-Settings.extension", appex: "LoginItems", keywords: ["open at login", "startup items", "background items", "extensions"] }
+        Pane { name: "Language & Region", id: "com.apple.Localization-Settings.extension", appex: "Localization", keywords: ["language", "region", "locale", "date format"] }
+        Pane { name: "Date & Time", id: "com.apple.Date-Time-Settings.extension", appex: "DateAndTime Extension", keywords: ["clock", "time zone"] }
+        Pane { name: "Sharing", id: "com.apple.Sharing-Settings.extension", appex: "Sharing", keywords: ["file sharing", "screen sharing", "remote login", "ssh", "computer name"] }
+        Pane { name: "Time Machine", id: "com.apple.Time-Machine-Settings.extension", appex: "TimeMachineSettings", keywords: ["backup"] }
+        Pane { name: "Transfer or Reset", id: "com.apple.Transfer-Reset-Settings.extension", appex: "TransferResetExtension", keywords: ["erase all content", "factory reset"] }
+        Pane { name: "Startup Disk", id: "com.apple.Startup-Disk-Settings.extension", appex: "StartupDisk" }
+        Pane { name: "Device Management", id: "com.apple.Profiles-Settings.extension", appex: "ProfilesSettingsExt", keywords: ["profiles", "mdm"] }
+        Pane { name: "Appearance", id: "com.apple.Appearance-Settings.extension", appex: "Appearance", keywords: ["dark mode", "light mode", "accent color", "theme"] }
+        Pane { name: "Accessibility", id: "com.apple.Accessibility-Settings.extension", appex: "AccessibilitySettingsExtension", keywords: ["voiceover", "zoom", "reduce motion"] }
+        Pane { name: "Control Center", id: "com.apple.ControlCenter-Settings.extension", appex: "ControlCenterSettings", keywords: ["menu bar"] }
+        Pane { name: "Siri", id: "com.apple.Siri-Settings.extension", appex: "SiriPreferenceExtension", keywords: ["apple intelligence", "dictation"] }
+        Pane { name: "Spotlight", id: "com.apple.Spotlight-Settings.extension", appex: "SpotlightPreferenceExtension" }
+        Pane { name: "Privacy & Security", id: "com.apple.settings.PrivacySecurity.extension", appex: "SecurityPrivacyExtension", keywords: ["permissions", "full disk access", "accessibility access", "location services", "camera access", "filevault", "gatekeeper"] }
+        Pane { name: "Desktop & Dock", id: "com.apple.Desktop-Settings.extension", appex: "DesktopSettings", keywords: ["dock", "mission control", "hot corners", "stage manager", "widgets"] }
+        Pane { name: "Displays", id: "com.apple.Displays-Settings.extension", appex: "DisplaysExt", keywords: ["monitor", "resolution", "brightness", "night shift"] }
+        Pane { name: "Wallpaper", id: "com.apple.Wallpaper-Settings.extension", appex: "Wallpaper", keywords: ["background", "desktop picture"] }
+        Pane { name: "Battery", id: "com.apple.Battery-Settings.extension", appex: "PowerPreferences", keywords: ["energy", "power", "low power mode"] }
+        Pane { name: "Lock Screen", id: "com.apple.Lock-Screen-Settings.extension", appex: "LockScreen", keywords: ["screen saver", "require password"] }
+        Pane { name: "Touch ID & Password", id: "com.apple.Touch-ID-Settings.extension", appex: "Touch ID & Password", keywords: ["fingerprint", "password"] }
+        Pane { name: "Users & Groups", id: "com.apple.Users-Groups-Settings.extension", appex: "UsersGroups", keywords: ["accounts", "users", "guest user"] }
+        Pane { name: "Internet Accounts", id: "com.apple.Internet-Accounts-Settings.extension", appex: "InternetAccountsSettingsExtension", keywords: ["mail accounts", "email accounts"] }
+        Pane { name: "Game Center", id: "com.apple.Game-Center-Settings.extension", appex: "GameCenterMacOSSettingsExtension" }
+        Pane { name: "Game Controllers", id: "com.apple.Game-Controller-Settings.extension", appex: "GameControllerMacSettings", keywords: ["gamepad"] }
+        Pane { name: "Wallet & Apple Pay", id: "com.apple.WalletSettingsExtension", appex: "WalletSettingsExtension" }
+        Pane { name: "Keyboard", id: "com.apple.Keyboard-Settings.extension", appex: "KeyboardSettings", keywords: ["keyboard shortcuts", "input sources", "key repeat"] }
+        Pane { name: "Mouse", id: "com.apple.Mouse-Settings.extension", appex: "MouseExtension", keywords: ["pointer speed", "natural scrolling"] }
+        Pane { name: "Trackpad", id: "com.apple.Trackpad-Settings.extension", appex: "TrackpadExtension", keywords: ["gestures", "tap to click", "natural scrolling"] }
+        Pane { name: "Printers & Scanners", id: "com.apple.Print-Scan-Settings.extension", appex: "PrinterScannerSettings", keywords: ["printer"] }
+        Pane { name: "Apple Account", id: "com.apple.systempreferences.AppleIDSettings", appex: "AppleIDSettings", keywords: ["apple id", "icloud"] }
+        Pane { name: "Family", id: "com.apple.Family-Settings.extension", appex: "FamilySettings", keywords: ["family sharing"] }
+    ]
+}
+
+/// What System Settings' own words add nothing to: "login settings" is
+/// asking for login.
+priv fn strip(query: str) -> str {
+    let q = nl.text.trim(query, " ").to_owned()
+    for tail in [" settings", " preferences", " pane"] {
+        if q.len() > tail.len() && std.text.eq_ignore_ascii_case(q[q.floor_char_boundary(q.len() - tail.len())..], tail) {
+            q = nl.text.trim_end(q[..q.len() - tail.len()], " ").to_owned()
+        }
+    }
+    q
+}
+
+/// The panes `query` asks for, best first (table order among equals),
+/// lifted by how often each was opened (`counts`, by its address).
+pub fn rank(query: str, panes: [Pane], counts: nl.launch_counts.Counts, max: u64) -> Vec<nl.search.Ranked> {
+    let q = strip(query)
+    let top = nl.search.Top { max }
+    if q.len() < 2 { return top.out }
+    for i in 0..panes.len() {
+        let .Some(m) = nl.search.score_named(q, panes[i].name, panes[i].keywords, nl.search.MIN_LOOSE) else { continue }
+        m.score += nl.search.lift(counts.of(panes[i].url()))
+        top.offer(nl.search.Ranked { index: i, found: m })
+    }
+    top.out
+}
+
+priv fn best(query: str) -> str {
+    let r = rank(query, all(), nl.launch_counts.Counts {}, 3)
+    if r.is_empty() { "" } else { all()[r[0].index].name.clone() }
+}
+
+test "panes are found by name and by the words people use" {
+    let wanted = [
+        ("login items", "Login Items & Extensions"), ("login settings", "Login Items & Extensions"),
+        ("wifi", "Wi-Fi"), ("dark mode", "Appearance"), ("bluetooth", "Bluetooth"), ("saf", ""), ("w", ""),
+    ]
+    for w in wanted { std.r#test.assert_eq(w.0, best(w.0), w.1) }
+    // Its name's letters light up; a keyword's light nothing.
+    assert rank("blue", all(), nl.launch_counts.Counts {}, 3)[0].found.hits.len() == 4
+    assert rank("wifi", all(), nl.launch_counts.Counts {}, 3)[0].found.hits.is_empty()
+    assert all().len() == 44
+    let keyboard = [p.url() for p in all() if p.name == "Keyboard"]
+    assert keyboard == [KEYBOARD_URL.clone()]
+}

@@ -1,0 +1,92 @@
+/// The files and folders file search lists, and a typed path's: the path
+/// itself, then its folder's entries that start with what follows the last `/`.
+namespace nl.files
+
+pub const MAX_ROWS: u64 = 5
+pub const MAX_PATH: u64 = 4096
+
+pub struct Entry { path: str, folder: bool, found: nl.search.Match }
+
+pub fn Entry.name(e: Entry) -> view str {
+    if e.path == "/" { return e.path[..] }
+    e.path[(e.path.rfind("/") ?? 0) + 1..]
+}
+
+/// What was found, best first; `exact` when a path typed out exists.
+pub struct List { entries: Vec<Entry> = [], exact: bool = false }
+
+/// Lists `path` once, by its match, among the `MAX_ROWS` best.
+pub fn List.add(mut l: List, path: str, folder: bool, m: nl.search.Match) {
+    if path.is_empty() || path.len() >= MAX_PATH { return }
+    for e in l.entries {
+        if e.path == path { return }
+    }
+    l.entries.push(Entry { path: path.clone(), folder, found: m.clone() })
+    l.entries.sort_by { a, b => b.found.score.cmp(a.found.score) }
+    l.entries.truncate(MAX_ROWS)
+}
+
+/// A typed path, as it is looked for: the path itself without its last
+/// slashes, the folder its last part is in, and what that part starts with.
+pub struct Typed { clean: str, dir: str, prefix: str, ends_in_slash: bool }
+
+pub fn Typed.of(query: str, home: str) -> Option<nl.files.Typed> {
+    if !nl.paths.is_path(query) { return .None }
+    let .Some(path) = nl.paths.expand(query, home) else { return .None }
+    let clean = nl.text.trim_end(path, "/").to_owned()
+    if clean.is_empty() { clean = "/" }
+    let .Some(slash) = (try path.rfind("/")).ok() else { return .None }
+    let dir = if slash == 0 { "/" } else { path[..slash].clone() }
+    .Some(Typed { clean, dir, prefix: path[slash + 1..].clone(), ends_in_slash: path.ends_with("/") })
+}
+
+/// How well an entry called `name` completes the path; none when it doesn't.
+/// A hidden one is listed only for a prefix that starts with a dot.
+pub fn Typed.completes(t: Typed, name: str) -> Option<nl.search.Match> {
+    if name.is_empty() || !nl.text.starts_with_fold(name, t.prefix) { return .None }
+    if name.starts_with(".") && !t.prefix.starts_with(".") { return .None }
+    .Some(nl.search.score(t.prefix, name) ?? nl.search.Match { score: 1 })
+}
+
+/// Keeps the last answer's matching rows while a new answer is on its way.
+pub fn List.filter(mut l: List, query: str, home: str) {
+    let typed = Typed.of(query, home)
+    let kept = List {}
+    for e in l.entries {
+        let m: Option<nl.search.Match> = match typed {
+            .Some(t) => if e.path == t.clean {
+                kept.exact = true
+                .Some(nl.search.Match { score: nl.search.EXACT_PATH })
+            } else if nl.paths.dirname(e.path) == t.dir {
+                t.completes(e.name())
+            } else {
+                .None
+            }
+            .None => if nl.paths.is_path(query) { .None } else { nl.search.score(query, e.name()) }
+        }
+        if m is .Some(found) { kept.add(e.path, e.folder, found) }
+    }
+    l = kept
+}
+
+test "the last answer's rows that still match stay, best first" {
+    let l = List {}
+    for p in ["/h/notes.txt", "/h/node", "/h/.norc", "/other/notes"] { l.add(p, false, nl.search.Match { score: 1 }) }
+    let words = l.clone()
+    words.filter("nod", "/h")
+    assert [e.path.clone() for e in words.entries] == ["/h/node"]
+    let path = l.clone()
+    path.filter("~/no", "/h")
+    assert [e.path.clone() for e in path.entries] == ["/h/node", "/h/notes.txt"] && !path.exact
+    path.filter("~/node/", "/h")
+    assert path.exact && path.entries.len() == 1
+    l.filter("~bob/x", "/h")
+    assert l.entries.is_empty()
+}
+
+test "a list keeps its best rows, each path once" {
+    let l = List {}
+    for i in 0..MAX_ROWS + 3 { l.add("/f$i", false, nl.search.Match { score: i.to_i32() }) }
+    l.add("/f7", false, nl.search.Match { score: 100 })
+    assert [e.path.clone() for e in l.entries] == ["/f7", "/f6", "/f5", "/f4", "/f3"]
+}

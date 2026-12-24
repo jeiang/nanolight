@@ -1,0 +1,76 @@
+namespace nl.launchers
+
+const NOW: i64 = 1_800_000_000
+
+/// Apps by name, each at /Applications/<name>.app.
+fn apps_named(names: [str]) -> Vec<App> {
+    let out: Vec<App> = []
+    for n in names { out.push(App { name: n.clone(), path: "/Applications/$n.app", folder: "Applications" }) }
+    out
+}
+
+priv fn script(title: str, file: str) -> Script {
+    Script { title: title.clone(), package: "Mine", file: .Some(file.clone()), key: "script:$file" }
+}
+
+test "apps and scripts take turns by name, and opening one suggests it" {
+    let ix = Index.new(apps_named(["Safari", "Calculator", "Notes", "safari"]), [
+        script("Greet", "/s/greet.sh"), script("SAFARI", "/s/safari.sh"),
+        Script { title: "Script Commands Folder", package: "Raycast", file: .None, key: "script-folder:" },
+    ])
+    let names: Vec<str> = [ix.name(it).to_owned() for it in ix.order]
+    assert names == ["Calculator", "Greet", "Notes", "Safari", "Script Commands Folder"]
+    // Nothing opened yet: the starters there are.
+    let t = Tally {}
+    let starters = ["Safari", "Mail", "Notes"]
+    let first = ix.suggestions(starters, t, NOW, 3)
+    assert first.len() == 2 && ix.name(first[0]) == "Safari"
+    // Opened, a script comes first; ties go by name.
+    t.counts.bump("script:/s/greet.sh")
+    t.counts.bump("script:/s/greet.sh")
+    t.counts.bump("/Applications/Calculator.app")
+    let opened = ix.suggestions(starters, t, NOW, 3)
+    assert opened.len() == 3 && opened[0] == .Script(0) && ix.name(opened[1]) == "Calculator"
+    let record = ix.launches(t.counts)
+    assert record.len() == 2 && record[1].path == "script:/s/greet.sh" && record[1].count == 2
+    assert ix.find("script:/s/greet.sh", "") == .Some(.Script(0))
+    assert ix.find("/elsewhere/greet.sh", "GREET") == .Some(.Script(0))
+}
+
+test "rank keeps the best, best first, and opening often lifts a name" {
+    let ix = Index.new(apps_named(["Notes Helper", "Notes", "Numbers", "Keynote"]), [])
+    let t = Tally {}
+    let r = ix.rank("no", t, NOW, 3)
+    assert [ix.name(f.item).to_owned() for f in r] == ["Notes", "Notes Helper", "Keynote"]
+    // The helper, opened once, climbs past Notes.
+    t.counts.bump("/Applications/Notes Helper.app")
+    assert ix.name(ix.rank("no", t, NOW, 3)[0].item) == "Notes Helper"
+    assert ix.rank("no", t, NOW, 2).len() == 2
+    // Chosen for these letters before, Numbers leads; a whole name typed still does.
+    t.learning.teach("n", "/Applications/Numbers.app")
+    assert ix.name(ix.rank("n", t, NOW, 3)[0].item) == "Numbers"
+}
+
+test "pinyin keys find CJK display names, and light nothing" {
+    let ix = Index.new([App { name: "微信", path: "/Applications/WeChat.app", folder: "Applications", pinyin: "weixin" }], [])
+    let r = ix.rank("weixin", Tally {}, NOW, 3)
+    assert r.len() == 1 && r[0].found.hits.is_empty()
+}
+
+test "counts outlive a scan that missed their app, and follow its path" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        let t = Tally {}
+        t.bump("/Volumes/Studio/Logic.app", NOW)
+        t.bump("/Volumes/Studio/Logic.app", NOW)
+        t.bump("C:\\Windows\\explorer.exe", NOW)
+        // The volume is not mounted, and the app has another name now: both keep theirs.
+        let again = Tally.load(NOW)
+        again.adopt(Index.new([App { name: "微信", path: "C:\\Windows\\explorer.exe", folder: "" }], []))
+        assert again.counts.of("C:\\Windows\\explorer.exe") == 1 && again.counts.of("/Volumes/Studio/Logic.app") == 2
+        // An older row by the app's name, in any case, is its path's from now on.
+        assert nl.prefs.set_text(.Launches, "safari\t4\n")
+        let old = Tally.load(NOW)
+        old.adopt(Index.new(apps_named(["Safari"]), []))
+        assert old.counts.of("/Applications/Safari.app") == 4
+    }
+}

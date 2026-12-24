@@ -70,11 +70,13 @@ pub fn percent_encode(mut out: str, s: str, keep: str = "", plus: bool = false) 
         if c == ' ' && plus {
             out.push("+")
         } else if std.text.is_ascii_alnum(c) || has_byte("-_.~", c) || (c < 128 && has_byte(keep, c)) {
-            out.push_byte(c)
+            out.push(s[i..i + 1])
         } else {
             out.push("%")
-            out.push_byte(HEX.byte((c >> 4).to_u64()))
-            out.push_byte(HEX.byte((c & 15).to_u64()))
+            let high = (c >> 4).to_u64()
+            let low = (c & 15).to_u64()
+            out.push(HEX[high..high + 1])
+            out.push(HEX[low..low + 1])
         }
     }
 }

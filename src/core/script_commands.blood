@@ -1,0 +1,198 @@
+/// Raycast Script Commands (github.com/raycast/script-commands, MIT), run
+/// by Nanolight itself: no JavaScript. A script command is any script
+/// (bash, Python, Ruby, PowerShell…) whose comments say what it is:
+///
+///     # @raycast.schemaVersion 1
+///     # @raycast.title Generate UUID
+///     # @raycast.mode silent
+///     # @raycast.packageName Developer Utilities
+///     # @raycast.icon 💻
+///     # @raycast.argument1 { "type": "text", "placeholder": "Name" }
+namespace nl.script_commands
+
+@derive(Copy, Eq)
+pub enum Mode { Silent, Compact, FullOutput, Inline }
+
+/// A dropdown's choice.
+@derive(Eq, std.Json)
+pub struct Choice { title: str = "", value: str = "" }
+
+/// Its JSON's own names.
+@derive(std.Json)
+priv struct Declared {
+    r#type: str = "text"
+    placeholder: str = ""
+    optional: bool = false
+    percentEncoded: bool = false
+    data: Vec<Choice> = []
+}
+
+pub struct Argument {
+    kind: nl.raycast.FieldKind
+    placeholder: str
+    optional: bool
+    percent_encoded: bool
+    data: Vec<Choice>
+}
+
+pub struct Meta {
+    title: str = ""
+    mode: Mode = .FullOutput
+    package: str = ""
+    icon: str = ""
+    description: str = ""
+    cwd: str = ""
+    confirm: bool = false
+    /// `argument1` to `argument3`, by slot.
+    args: Vec<Option<Argument>> = [.None, .None, .None]
+}
+
+const KEY_MARKER: str = "@raycast."
+const COMMENT_STARTS: [str; 4] = ["#", "//", "--", ";"]
+/// Header lines read at most: the header sits at the top.
+const HEADER_LINES_MAX: u64 = 200
+/// The most of a file that is read for its header.
+pub const HEADER_BYTES_MAX: u64 = 8192
+
+/// The `@raycast.` keys in a script's comments. None when it isn't a script
+/// command (no schemaVersion or no title).
+pub fn parse(text: str) -> Option<Meta> {
+    let m = Meta {}
+    let schema = false
+    let seen: u64 = 0
+    for raw in text.split("\n") {
+        seen += 1
+        if seen > HEADER_LINES_MAX { break }
+        let line = nl.text.trim(raw, " \t\r").to_owned()
+        if !is_comment(line) { continue }
+        let .Some(at) = (try line.find(KEY_MARKER)).ok() else { continue }
+        let kv = line[at + KEY_MARKER.len()..].clone()
+        let end: u64 = 0
+        while end < kv.len() && kv.byte(end) != ' ' && kv.byte(end) != '\t' { end += 1 }
+        let value = nl.text.trim(kv[end..], " \t").to_owned()
+        match kv[..end] {
+            "schemaVersion" => schema = true
+            "title" => m.title = value
+            "packageName" => m.package = value
+            "icon" => m.icon = value
+            "description" => m.description = value
+            "currentDirectoryPath" => m.cwd = value
+            "needsConfirmation" => m.confirm = value == "true"
+            "mode" => m.mode = parse_mode(value)
+            "argument1" => m.args[0] = parse_argument(value)
+            "argument2" => m.args[1] = parse_argument(value)
+            "argument3" => m.args[2] = parse_argument(value)
+            _ => {}
+        }
+    }
+    if !schema || m.title.is_empty() { return .None }
+    .Some(m)
+}
+
+priv fn is_comment(line: str) -> bool {
+    for c in COMMENT_STARTS {
+        if line.starts_with(c) { return true }
+    }
+    false
+}
+
+priv fn parse_mode(value: str) -> Mode {
+    match value {
+        "silent" => .Silent
+        "compact" => .Compact
+        "inline" => .Inline
+        _ => .FullOutput
+    }
+}
+
+priv fn parse_argument(value: str) -> Option<Argument> {
+    let d = try { std.json.decode<Declared>(value)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(Argument {
+        kind: match d.r#type {
+            "password" => .Password
+            "dropdown" => .Dropdown
+            _ => .Text
+        }
+        placeholder: d.placeholder
+        optional: d.optional
+        percent_encoded: d.percentEncoded
+        data: d.data
+    })
+}
+
+/// The row that opens the script commands' folder.
+pub fn folder_row() -> nl.launchers.Script {
+    nl.launchers.Script { title: "Script Commands Folder", package: "Raycast", file: .None, key: "script-folder:" }
+}
+
+/// The row of the script command in `file`.
+pub fn row(m: Meta, file: str) -> nl.launchers.Script {
+    let package = if m.package.is_empty() { "Script Command" } else { m.package.clone() }
+    nl.launchers.Script { title: m.title.clone(), package, file: .Some(file.clone()), key: "script:$file" }
+}
+
+/// The most words of a shebang that are kept.
+const SHEBANG_WORDS_MAX: u64 = 7
+
+/// How to run `file`, whose text is `text`: its shebang's interpreter
+/// (`#!/usr/bin/env python3`), else by its extension on Windows, else `sh`.
+pub fn command(text: str, file: str, windows: bool) -> Vec<str> {
+    let argv: Vec<str> = if windows { by_extension(file) } else { [] }
+    if argv.is_empty() && text.starts_with("#!") {
+        let words = text[2..text.find("\n") ?? text.len()].clone().split_whitespace()
+        for i in 0..words.len() {
+            if argv.len() == SHEBANG_WORDS_MAX { break }
+            // On Windows "/usr/bin/env bash" is "bash" from the PATH (Git's).
+            let word = if windows { nl.paths.basename(words[i]).to_owned() } else { words[i].clone() }
+            if windows && i == 0 && word == "env" && words.len() > 1 { continue }
+            argv.push(word)
+        }
+    }
+    if argv.is_empty() { argv.push(if windows { "sh" } else { "/bin/sh" }) }
+    argv.push(file.clone())
+    argv
+}
+
+priv fn by_extension(file: str) -> Vec<str> {
+    match std.text.ascii_lower_str(file[file.rfind(".") ?? file.len()..].clone()) {
+        ".ps1" => ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        ".bat" | ".cmd" => ["cmd", "/c"]
+        ".py" => ["python"]
+        ".js" => ["node"]
+        _ => []
+    }
+}
+
+const WIKI: str = """
+    #!/usr/bin/env bash
+    # Required parameters:
+    # @raycast.schemaVersion 1
+    # @raycast.title Search Wikipedia
+    # @raycast.mode silent
+    # @raycast.packageName Web Searches
+    # @raycast.icon 📖
+    # @raycast.argument1 { "type": "text", "placeholder": "Query", "percentEncoded": true }
+    # @raycast.argument2 { "type": "dropdown", "placeholder": "Lang", "data": [{"title": "English", "value": "en"}] }
+    open "https://wikipedia.org"
+    """
+
+test "a script command's header" {
+    let .Some(m) = parse(WIKI) else { assert false; return }
+    assert m.title == "Search Wikipedia" && m.mode == .Silent && m.package == "Web Searches" && m.icon == "📖"
+    assert m.args[0] is .Some(a) && a.percent_encoded && a.kind == .Text
+    assert m.args[1] is .Some(b) && b.kind == .Dropdown && b.data == [Choice { title: "English", value: "en" }]
+    assert m.args[2] is .None
+    assert parse_argument(r#"{"type":"password"}"#) is .Some(p) && p.kind == .Password
+    assert parse_argument(r#"{"type":"number"}"#) is .Some(n) && n.kind == .Text
+    assert parse_argument("{") is .None && parse("#!/bin/sh\necho hi\n") is .None
+    // AppleScript's and JavaScript's comments too.
+    assert parse("-- @raycast.schemaVersion 1\n-- @raycast.title A\n") is .Some(x) && x.title == "A"
+    assert parse("// @raycast.schemaVersion 1\r\n// @raycast.title B\r\n") is .Some(y) && y.title == "B"
+}
+
+test "a script runs by its shebang, or its extension on Windows" {
+    assert command(WIKI, "/s/w.sh", false) == ["/usr/bin/env", "bash", "/s/w.sh"]
+    assert command(WIKI, "w.sh", true) == ["bash", "w.sh"]
+    assert command("echo", "x", false) == ["/bin/sh", "x"] && command("echo", "x", true) == ["sh", "x"]
+    assert command("#!/bin/zsh", "w.PS1", true)[0] == "powershell" && command("", "a.py", true) == ["python", "a.py"]
+}

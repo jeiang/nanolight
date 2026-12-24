@@ -1,0 +1,242 @@
+namespace nl.results
+
+/// What a query is asked of: the apps, the counts and the rest, the tests' own.
+struct World {
+    index: nl.launchers.Index = nl.launchers.Index {}
+    tally: nl.launchers.Tally = nl.launchers.Tally {}
+    quicklinks: Vec<nl.web.Quicklink> = nl.web.default_quicklinks()
+    rates: Option<nl.rates_table.Rates> = .None
+    rates_failed: bool = false
+    clip_on: bool = false
+    found: nl.files.List = nl.files.List {}
+    panes: Vec<nl.settings_panes.Pane> = []
+    commands: Vec<nl.commands.Command> = []
+}
+
+fn World.of(apps: [str]) -> World { World { index: nl.launchers.Index.new(nl.launchers.apps_named(apps), []) } }
+
+const STARTERS: [str; 2] = ["Safari", "System Settings"]
+
+fn World.ask(w: World, words: str, completions: [str]) -> Results {
+    let rates: Option<view nl.rates_table.Rates> = if w.rates is .Some(t) { .Some(t) } else { .None }
+    build(Input {
+        words: words.clone(), index: w.index, tally: w.tally, starters: STARTERS, quicklinks: w.quicklinks.view_of()
+        completions, rates, rates_failed: w.rates_failed, clip_on: w.clip_on, found: w.found
+        panes: w.panes.view_of(), commands: w.commands.view_of()
+    })
+}
+
+/// The rows as "kind:item", in order.
+fn listed(r: Results) -> str {
+    let out = ""
+    for row in r.rows { out.push("${row.kind}:${row.item} ") }
+    out.replace("Kind.", "")
+}
+
+fn count(r: Results, kind: Kind) -> u64 {
+    let n: u64 = 0
+    for row in r.rows { if row.kind == kind { n += 1 } }
+    n
+}
+
+/// The section heads, each before the place of its first row.
+fn heads(r: Results) -> str {
+    let out = ""
+    for i in 0..r.rows.len() {
+        if r.section(i) is .Some(name) { out.push("$i:$name ") }
+    }
+    out
+}
+
+const LINKS: str = "Quicklink:0 Quicklink:1 Quicklink:2 Quicklink:3 Quicklink:4 "
+
+test "math first, then apps; quicklinks only without an answer" {
+    let w = World.of(["Safari", "System Settings", "Calculator"])
+    let saf = w.ask("saf", [])
+    assert listed(saf) == "App:1 $LINKS"
+    assert heads(saf) == "0:Results 1:Search 2:Quicklinks "
+    let sum = w.ask("2^10 * 3", ["ignored"])
+    assert listed(sum) == "Calc:0 " && sum.answer == "3,072" && sum.hex == "0xC00" && heads(sum) == "0:Calculator "
+    // Too long to write out: shown and copied in scientific notation.
+    let big = w.ask("10^70", [])
+    assert big.answer == "1e70" && big.copy == "1e70" && big.hex == ""
+    let none = w.ask("", [])
+    assert none.rows.len() == 2 && heads(none) == "0:Suggestions "
+    // No app: the search for what was typed comes first.
+    let words = w.ask("liquid glass", [])
+    assert listed(words) == LINKS && heads(words) == "0:Search 1:Quicklinks "
+    // Completions under Google, in its section, then the other quicklinks.
+    let said = w.ask("liquid gl", ["liquid glass", "liquid glue"])
+    assert listed(said) == "Quicklink:0 Suggest:0 Suggest:1 Quicklink:1 Quicklink:2 Quicklink:3 Quicklink:4 "
+    assert heads(said) == "0:Search 3:Quicklinks "
+    let settings = w.ask("settings", [])
+    assert listed(settings) == "Settings:0 App:2 $LINKS"
+    // A full list of apps still ends with every quicklink.
+    let many = World.of(["Safari", "Mail", "Maps", "Pages", "Calendar", "Calculator", "FaceTime"])
+    let full = many.ask("a", ["a1", "a2", "a3", "a4"])
+    assert full.rows.len() == MAX_ROWS && count(full, .App) == MAX_APPS && count(full, .Suggest) == 3
+    assert full.rows[MAX_ROWS - 1].kind == .Quicklink && full.rows[MAX_ROWS - 1].item == 4
+}
+
+test "a keyword sends the rest of the query to that quicklink alone" {
+    let w = World.of(["Safari"])
+    let r = w.ask("DDG  zig lang", ["ignored"])
+    assert listed(r) == "Quicklink:1 " && r.argument("DDG  zig lang") == "zig lang"
+    // The keyword alone, or a longer word, is an ordinary query.
+    assert listed(w.ask("ddg", [])) == LINKS
+    let other = w.ask("ddgs zig", [])
+    assert other.keyed is .None && other.argument("ddgs zig") == "ddgs zig"
+}
+
+test "Google's completions go with the quicklink that is Google, wherever it is" {
+    let w = World.of([])
+    w.quicklinks = [
+        nl.web.Quicklink { name: "Duck", url: "https://duckduckgo.com/?q={argument}" }
+        nl.web.Quicklink { name: "G", url: "https://www.google.co.uk.example.com/?q={argument}" }
+        nl.web.Quicklink { name: "Web", url: "https://WWW.Google.com/search?q={argument}" }
+    ]
+    let r = w.ask("pizza", ["pizza near me", "pizza hut"])
+    assert r.google == .Some(2) && listed(r) == "Quicklink:0 Quicklink:1 Quicklink:2 Suggest:0 Suggest:1 "
+    assert heads(r) == "0:Search 1:Quicklinks "
+    w.quicklinks.truncate(2)
+    let without = w.ask("pizza", ["pizza near me"])
+    assert without.google is .None && without.rows.len() == 2
+}
+
+test "System Settings' panes share the local results header" {
+    let w = World.of(["Safari", "System Settings", "Calculator"])
+    w.panes = nl.settings_panes.all()
+    let r = w.ask("login items", ["login items mac", "login items windows", "login items iphone"])
+    assert r.rows[0].kind == .Pane && w.panes[r.rows[0].item].name == "Login Items & Extensions"
+    assert r.section(0) == .Some("Results") && r.rows.len() <= MAX_ROWS
+    // "settings" is Nanolight's own Settings and System Settings the app,
+    // not every pane with "settings" in a word for it.
+    assert count(w.ask("settings", []), .Pane) == 0
+    assert w.ask("2+2", []).rows.len() == 1
+}
+
+test "a command, a file and a pane opened often climb past a closer match" {
+    let w = World.of(["Sle", "Discord"])
+    w.commands = nl.commands.every(.MacOs)
+    let .Some(m) = nl.search.score("sle", "sleeve.txt") else { assert false; return }
+    w.found.add("/notes/sleeve.txt", false, m)
+    // Nothing opened: the app whose whole name was typed.
+    assert w.ask("sle", []).rows[0].kind == .App
+    w.tally.counts.raise("command:Sleep", 5)
+    let slept = w.ask("sle", [])
+    assert slept.rows[0].kind == .Command && w.commands[slept.rows[0].item].name == "Sleep"
+    w.tally.counts.raise("/notes/sleeve.txt", 10)
+    assert w.ask("sle", []).rows[0].kind == .File
+    // Discord's shorter name leads Displays for "dis" until Displays is opened once.
+    w.found = nl.files.List {}
+    w.panes = nl.settings_panes.all()
+    assert w.ask("dis", []).rows[0].kind == .App
+    for p in w.panes { if p.name == "Displays" { w.tally.counts.bump(p.url()) } }
+    let shown = w.ask("dis", [])
+    assert shown.rows[0].kind == .Pane && w.panes[shown.rows[0].item].name == "Displays"
+}
+
+/// Files for "ho": a path typed out, and names that match worse.
+fn ho_files() -> nl.files.List {
+    let l = nl.files.List {}
+    l.add("/tmp/ho", true, nl.search.Match { score: 2000 })
+    for i in 1..nl.files.MAX_ROWS { l.add("/tmp/ho$i", false, nl.search.Match { score: 1 }) }
+    l
+}
+
+test "a full list of apps, panes and files keeps every quicklink, with one head for them all" {
+    let w = World.of(["Home", "Hopper", "Hotspot Shield", "Photos", "Shortcuts", "Photo Booth", "Phone"])
+    let said = ["hola", "hotmail", "hoy", "horoscopo"]
+    let local = MAX_ROWS - MAX_QUICKLINK_ROWS - 1
+    let r = w.ask("ho", said)
+    assert count(r, .App) == MAX_APPS && count(r, .Quicklink) == MAX_QUICKLINK_ROWS && count(r, .Suggest) == 3
+    // A path typed out leads; names that match worse fill what room the apps leave.
+    w.found = ho_files()
+    let with_files = w.ask("ho", said)
+    assert with_files.rows[0].kind == .File && count(with_files, .App) == MAX_APPS
+    assert count(with_files, .File) == local - MAX_APPS && count(with_files, .Quicklink) == MAX_QUICKLINK_ROWS
+    // Three panes match "ho" too (Desktop & Dock, Sound, Keyboard).
+    w.panes = nl.settings_panes.all()
+    let all = w.ask("ho", said)
+    assert count(all, .Pane) > 0 && count(all, .App) + count(all, .Pane) + count(all, .File) == local
+    assert all.rows.len() == MAX_ROWS && std.text.count(heads(all), ":") == MAX_HEADS
+    assert w.ask("2+2", []).rows.len() == 1
+}
+
+test "a conversion is answered like math, with the rate under a currency's" {
+    let w = World.of(["Safari"])
+    let km = w.ask("10 km to mi", [])
+    assert km.answer == "6.2137119224 mi" && km.copy == "6.2137119224" && km.expr == "10 km" && !km.need_rates
+    assert count(w.ask("10 m to min", []), .Calc) == 0
+    let waiting = w.ask("100 usd to ttd", [])
+    assert waiting.answer == "Loading rates…" && waiting.need_rates && waiting.pending && waiting.copy == ""
+    assert count(waiting, .Quicklink) == MAX_QUICKLINK_ROWS && waiting.rows[waiting.actionable(0)].kind == .Quicklink
+    w.rates_failed = true
+    assert w.ask("100 usd to ttd", []).answer == "Rates unavailable"
+    w.rates = nl.rates_table.Rates.parse(r#"{"date":"2026-11-03","usd":{"usd":1,"ttd":6.785}}"#)
+    let r = w.ask("100 USD in TTD", [])
+    assert r.answer == "678.50 TTD" && r.copy == "678.50" && r.expr == "100 USD" && r.hex == "" && !r.pending
+    assert r.note == "1 USD = 6.785 TTD · 2026-11-03" && r.actionable(0) == 0
+    let sum = w.ask("2+2", [])
+    assert sum.note == "" && sum.copy == "4"
+}
+
+test "math around a conversion: the card shows the amount worked out and copies the answer" {
+    let w = World.of(["Safari"])
+    w.rates = nl.rates_table.Rates.parse(r#"{"date":"2026-11-03","usd":{"usd":1,"ttd":6.785,"eur":0.86}}"#)
+    let cases: Vec<(str, str, str, str)> = [
+        ("3 * 10 km to mi", "30 km", "18.6411357671 mi", "18.6411357671"),
+        ("10 km to mi / 2", "10 km", "3.1068559612 mi", "3.1068559612"),
+        ("(2 + 3) * 2 km to m", "10 km", "10,000 m", "10000"),
+        // An operator with nothing after it yet keeps the answer so far.
+        ("10 km to mi *", "10 km", "6.2137119224 mi", "6.2137119224"),
+        ("2 + 3 *", "2 + 3", "5", "5"),
+        ("35 * 7 ttd to usd", "245 TTD", "36.11 USD", "36.11"),
+        ("12 ttd to usd * 12", "12 TTD", "21.22 USD", "21.22"),
+        ("12 ttd to usd *", "12 TTD", "1.77 USD", "1.77"),
+        ("$$20 * 3 in eur", "60 USD", "51.60 EUR", "51.60"),
+    ]
+    for c in cases {
+        let r = w.ask(c.0, [])
+        assert r.rows[0].kind == .Calc && r.expr == c.1 && r.answer == c.2 && r.copy == c.3
+    }
+    assert w.ask("12 ttd to usd * 12", []).note == "1 TTD = 0.147384 USD · 2026-11-03"
+    w.rates = .None
+    for q in ["12 ttd to usd * 12", "12 ttd to usd /"] { assert w.ask(q, []).pending }
+}
+
+test "system commands compete by match without taking a quicklink's row" {
+    let w = World.of(["Sleep Aid", "Sleepy", "Sleeper", "Sleeping", "Sleep Cycle", "Sleep Timer", "Sleep Log"])
+    w.commands = nl.commands.every(.MacOs)
+    // An exact command beats prefix app matches; every quicklink stays.
+    let r = w.ask("sleep", ["sleep a", "sleep b", "sleep c", "sleep d"])
+    assert r.rows[0].kind == .Command && count(r, .Command) <= MAX_COMMANDS && count(r, .Quicklink) == 5
+    assert r.rows.len() <= MAX_ROWS
+    // Not with a keyword or math, nor when their program is missing.
+    assert listed(w.ask("ddg sleep", [])) == "Quicklink:1 " && w.ask("2+2", []).rows.len() == 1
+    w.commands = []
+    assert count(w.ask("sleep", []), .Command) == 0
+}
+
+test "Clipboard History competes with apps by its name's match" {
+    let w = World.of(["ColorSync Utility", "Archive Utility", "Clip"])
+    w.clip_on = true
+    let r = w.ask("cli", [])
+    assert count(r, .Clipboard) == 1 && r.section(0) == .Some("Results") && r.section(1) is .None
+    // Its own word wins even over a frequently opened app.
+    w.tally.counts.raise("/Applications/Clip.app", 100)
+    assert w.ask("clip", []).rows[0].kind == .Clipboard
+    assert w.ask("cl", []).rows[0].kind == .App
+    w.clip_on = false
+    assert count(w.ask("cli", []), .Clipboard) == 0
+}
+
+test "math is what the card takes: trailing operators, conversions, money by the table" {
+    for q in ["2 + 3", "2 + 3 *", " 2 * 3 − ", "10 km to mi", "10 km to mi *", "100 usd to xyz"] {
+        assert math(q, .None, .None) is .Some(_)
+    }
+    // "2 +" is "2" so far: no operator, no card.
+    for q in ["", "42", "2 +", "safari", "10 km report", "10 m to min"] { assert math(q, .None, .None) is .None }
+    let .Some(table) = nl.rates_table.Rates.parse(r#"{"date":"2026-11-03","usd":{"usd":1}}"#) else { assert false; return }
+    assert math("100 usd to usd", .Some(table), .None) is .Some(_) && math("100 usd to xyz", .Some(table), .None) is .None
+}

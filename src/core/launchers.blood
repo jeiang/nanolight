@@ -1,0 +1,234 @@
+/// What the panel opens by name: the apps and the script commands, two lists
+/// taken side by side in one name order, and how often each was opened,
+/// which lifts it in the ranking and lists it for an empty query.
+namespace nl.launchers
+
+@derive(Eq)
+pub struct App {
+    name: str
+    path: str
+    /// The folder it is in, as the row shows it: "Applications", "Utilities".
+    folder: str
+    /// Mandarin reading as ASCII (scan time), for Latin queries.
+    pinyin: str = ""
+}
+
+/// A script command found, or the row that opens their folder.
+@derive(Eq)
+pub struct Script {
+    title: str
+    /// Its package's name, as its row shows it; "Raycast" for the folder's row.
+    package: str
+    /// Its file; none for the row that opens the folder.
+    file: Option<str>
+    /// What its launches are counted under: `script:<file>`, or `script-folder:`.
+    key: str
+}
+
+/// An app, or a script command, by its place in `Index`.
+@derive(Copy, Eq)
+pub enum Item { App(u64), Script(u64) }
+
+/// The apps and script commands of this machine, each list by name and
+/// without duplicates.
+@derive(Eq)
+pub struct Index {
+    apps: Vec<App> = []
+    scripts: Vec<Script> = []
+    /// Both, in one name order.
+    order: Vec<Item> = []
+}
+
+/// The first of a name stays: an app's over a later one's, and an app's over
+/// a script's.
+pub fn Index.new(move found: Vec<App>, move scripts: Vec<Script>) -> nl.launchers.Index {
+    let named: Set<str> = Set.new()
+    let apps: Vec<App> = []
+    for a in move found {
+        if named.insert(std.text.ascii_lower_str(a.name)) { apps.push(a) }
+    }
+    let kept: Vec<Script> = []
+    for s in move scripts {
+        if named.insert(std.text.ascii_lower_str(s.title)) { kept.push(s) }
+    }
+    apps.sort_by_key { a => std.text.ascii_lower_str(a.name) }
+    kept.sort_by_key { s => std.text.ascii_lower_str(s.title) }
+    let order: Vec<Item> = []
+    let s: u64 = 0
+    for i in 0..apps.len() {
+        while s < kept.len() && std.text.ascii_lower_str(kept[s].title) < std.text.ascii_lower_str(apps[i].name) {
+            order.push(.Script(s))
+            s += 1
+        }
+        order.push(.App(i))
+    }
+    for i in s..kept.len() { order.push(.Script(i)) }
+    Index { apps, scripts: kept, order }
+}
+
+pub fn Index.name(ix: Index, it: Item) -> view str {
+    match it {
+        .App(i) => ix.apps[i].name[..]
+        .Script(i) => ix.scripts[i].title[..]
+    }
+}
+
+/// What its count is kept under: an app's path, a script's `key`.
+pub fn Index.key(ix: Index, it: Item) -> view str {
+    match it {
+        .App(i) => ix.apps[i].path[..]
+        .Script(i) => ix.scripts[i].key[..]
+    }
+}
+
+pub fn Index.find_key(ix: Index, key: str) -> Option<Item> {
+    for it in ix.order {
+        if ix.key(it) == key { return .Some(it) }
+    }
+    .None
+}
+
+/// The app called `name` in any case, else the script.
+pub fn Index.find_name(ix: Index, name: str) -> Option<Item> {
+    for i in 0..ix.apps.len() {
+        if std.text.eq_ignore_ascii_case(ix.apps[i].name, name) { return .Some(.App(i)) }
+    }
+    for i in 0..ix.scripts.len() {
+        if std.text.eq_ignore_ascii_case(ix.scripts[i].title, name) { return .Some(.Script(i)) }
+    }
+    .None
+}
+
+/// The one whose key is `path`, else (older rows, other machines' records)
+/// the one named `name`.
+pub fn Index.find(ix: Index, path: str, name: str) -> Option<Item> {
+    if !path.is_empty() {
+        if ix.find_key(path) is .Some(it) { return .Some(it) }
+    }
+    ix.find_name(name)
+}
+
+/// How well `query` names `it`: by its name, or an app's by its pinyin.
+priv fn Index.score(ix: Index, query: str, it: Item) -> Option<nl.search.Match> {
+    let m = nl.search.score(query, ix.name(it))
+    if it is .App(i) && !ix.apps[i].pinyin.is_empty() {
+        let .Some(p) = nl.search.score(query, ix.apps[i].pinyin) else { return m }
+        let via = p.score - nl.search.PINYIN_COST
+        let better = if m is .Some(b) { via > b.score } else { true }
+        if better { return .Some(nl.search.Match { score: via }) }
+    }
+    m
+}
+
+/// How often each thing was opened, and what was learned from it.
+pub struct Tally {
+    counts: nl.launch_counts.Counts = nl.launch_counts.Counts {}
+    learning: nl.learn.Learning = nl.learn.Learning {}
+}
+
+pub struct Found { item: Item, found: nl.search.Match }
+
+/// The best `max` for `query`, best first (name order among equals): by name,
+/// lifted by how often each was opened, and by having been chosen for it before.
+pub fn Index.rank(ix: Index, query: str, tally: Tally, now: i64, max: u64) -> Vec<Found> {
+    let top = nl.search.Top { max }
+    // A name typed whole outranks what was learned.
+    let chosen = if ix.find_name(query) is .Some(_) { Option<str>.None } else { tally.learning.chosen(query) }
+    for i in 0..ix.order.len() {
+        let it = ix.order[i]
+        let .Some(m) = ix.score(query, it) else { continue }
+        let key = ix.key(it)
+        m.score += tally.learning.boost(key, tally.counts.of(key), now)
+        if chosen is .Some(path) && path == key { m.score += nl.learn.LEARNED }
+        top.offer(nl.search.Ranked { index: i, found: m })
+    }
+    let out: Vec<Found> = []
+    for r in move top.out { out.push(Found { item: ix.order[r.index], found: r.found }) }
+    out
+}
+
+/// Up to `max` for an empty query: the most opened, else those of `starters`
+/// (names) there are.
+pub fn Index.suggestions(ix: Index, starters: [str], tally: Tally, now: i64, max: u64) -> Vec<Item> {
+    let warm: Vec<(i64, u64)> = []
+    for i in 0..ix.order.len() {
+        let key = ix.key(ix.order[i])
+        let w = tally.learning.warm(key, tally.counts.of(key), now)
+        if w > 0 { warm.push((w, i)) }
+    }
+    warm.sort_by { a, b => b.0.cmp(a.0) }
+    warm.truncate(max)
+    let out: Vec<Item> = [ix.order[w.1] for w in warm]
+    for s in starters {
+        if out.len() == max { break }
+        if ix.find_name(s) is .Some(it) && !out.contains(it) { out.push(it) }
+    }
+    out
+}
+
+/// Every one opened, as a synced record lists them, in name order.
+pub fn Index.launches(ix: Index, counts: nl.launch_counts.Counts) -> Vec<nl.settings.Launch> {
+    let out: Vec<nl.settings.Launch> = []
+    for it in ix.order {
+        let path = ix.key(it).to_owned()
+        let count = counts.of(path)
+        if count > 0 { out.push(nl.settings.Launch { name: ix.name(it).to_owned(), path, count }) }
+    }
+    out
+}
+
+// ----- the tally, kept in the store: the one writer of its keys -----
+
+/// The counts and what was learned, as kept.
+pub fn Tally.load(now: i64) -> nl.launchers.Tally needs { nl.kv.Store, std.Log } {
+    let t = Tally { counts: nl.launch_counts.Counts.parse(nl.prefs.text(.Launches) ?? "") }
+    if nl.prefs.text(.Learning) is .Some(kept) { t.learning.parse(kept, now) }
+    let keys = t.counts.map.keys_view().to_vec()
+    for key in keys { t.learning.seed(key, t.counts.of(key), now) }
+    t.save_learning()
+    t
+}
+
+/// Counts an opening of `key`, and keeps it.
+pub fn Tally.bump(mut t: Tally, key: str, now: i64) needs { nl.kv.Store, std.Log } {
+    t.learning.seed(key, t.counts.of(key), now)
+    t.learning.opened(key, now)
+    t.counts.bump(key)
+    t.save()
+}
+
+/// `key`'s count, at least `count` (another machine's); kept by `save`.
+pub fn Tally.raise(mut t: Tally, key: str, count: u16, now: i64) {
+    t.counts.raise(key, count)
+    t.learning.seed(key, count, now)
+}
+
+pub fn Tally.save(t: Tally) needs { nl.kv.Store, std.Log } {
+    let _ = nl.prefs.set_text(.Launches, t.counts.encode())
+    t.save_learning()
+}
+
+pub fn Tally.teach(mut t: Tally, query: str, path: str) needs { nl.kv.Store, std.Log } {
+    t.learning.teach(query, path)
+    t.save_learning()
+}
+
+/// The conversion `query` makes was taken: its target is offered first next time.
+pub fn Tally.converted(mut t: Tally, query: str) needs { nl.kv.Store, std.Log } {
+    let .Some(p) = nl.convert.pair(query) else { return }
+    t.learning.converted(p)
+    t.save_learning()
+}
+
+priv fn Tally.save_learning(t: Tally) needs { nl.kv.Store, std.Log } {
+    let _ = nl.prefs.set_text(.Learning, t.learning.encode())
+}
+
+/// Older rows kept an app's count by its name: its key keeps it now.
+pub fn Tally.adopt(mut t: Tally, ix: Index) {
+    let keys = t.counts.map.keys_view().to_vec()
+    for old in keys {
+        if ix.find_key(old) is .Some(_) { continue }
+        if ix.find_name(old) is .Some(it) { t.counts.rename(old, ix.key(it).to_owned()) }
+    }
+}

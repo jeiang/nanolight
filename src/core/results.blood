@@ -1,0 +1,391 @@
+/// What the panel lists for a query, in order: the answer when it is math,
+/// local results ranked together by match (apps and script commands, files
+/// and folders, panes, commands, each lifted by how often it was opened; or
+/// the apps and scripts opened most, with no query),
+/// then the quicklinks: the first is a search for exactly what is typed, and
+/// Google's completions of it go under the quicklink whose address is
+/// Google's, a key or two away. `<keyword> words` runs only that quicklink.
+/// With no app or answer, Return searches what was typed (as an address bar's
+/// does). Completions land a moment after the rest; the panel keeps the
+/// selection on the row it was on.
+namespace nl.results
+
+/// What a row is; `Row.item` is its place in that list.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Calc
+    App
+    /// A script command, or the row that opens their folder.
+    Script
+    File
+    /// A pane of System Settings.
+    Pane
+    /// A system command.
+    Command
+    /// Nanolight's own Settings, listed when the query asks for them.
+    Settings
+    /// Clipboard History, listed when the query asks for it.
+    Clipboard
+    Quicklink
+    /// One of Google's completions.
+    Suggest
+}
+
+/// The header over a kind's rows.
+@derive(Copy, Eq)
+priv enum Section {
+    /// "Calculator", over the answer's card.
+    Card
+    /// "Results", or "Suggestions" with no query: the local rows, ranked together.
+    Local
+    /// "Search" over the first quicklink (the search for what was typed),
+    /// "Quicklinks" over the rest.
+    Web
+    /// The section of the row above: a completion goes with its quicklink.
+    Above
+}
+
+priv fn Kind.section(k: Kind) -> Section {
+    match k {
+        .Calc => .Card
+        .App | .Script | .File | .Pane | .Command | .Settings | .Clipboard => .Local
+        .Quicklink => .Web
+        .Suggest => .Above
+    }
+}
+
+pub const CLIPBOARD_TITLE: str = "Clipboard History"
+
+/// What Return does, as the footer says it ("Open Application"); it names the
+/// quicklink after its own: "Search Google".
+pub fn Kind.action(k: Kind) -> str {
+    match k {
+        .Calc => "Copy Answer"
+        .App | .Script => "Open Application"
+        .File => "Open"
+        .Pane => "Open in System Settings"
+        .Command => "Run Command"
+        .Settings => "Open Settings"
+        .Clipboard => "Open Clipboard History"
+        .Quicklink => "Search"
+        .Suggest => "Search Google"
+    }
+}
+
+/// The same, as the selected row says it ("Open"); a card and a search say nothing.
+pub fn Kind.hint(k: Kind) -> str {
+    match k {
+        .App | .Script | .File | .Pane | .Settings | .Clipboard => "Open"
+        .Command => "Run"
+        .Calc | .Quicklink | .Suggest => ""
+    }
+}
+
+/// The symbol on its row's tile when it has no icon of its own.
+pub fn Kind.symbol(k: Kind) -> str {
+    match k {
+        .App | .Script | .Pane => "app.dashed"
+        .File => "doc"
+        .Command => "terminal"
+        .Settings => "gearshape"
+        .Clipboard => "doc.on.doc"
+        .Quicklink => "globe"
+        .Suggest => "magnifyingglass"
+        .Calc => ""
+    }
+}
+
+pub struct Row {
+    kind: Kind
+    item: u64 = 0
+    /// Which of its name's bytes the query matched.
+    found: nl.search.Match = nl.search.Match { score: 0 }
+}
+
+/// Apps and scripts share this cap.
+pub const MAX_APPS: u64 = 6
+/// Per-kind caps within the shared, match-ranked local results.
+const MAX_PANES: u64 = 3
+const MAX_COMMANDS: u64 = 3
+/// The quicklinks listed under the apps; later ones answer to their keyword.
+pub const MAX_QUICKLINK_ROWS: u64 = 5
+/// The tallest list: every app and quicklink row, and Google's completions
+/// (`suggest.MAX_ROWS`) but one; with fewer local rows, all of them.
+pub const MAX_ROWS: u64 = 14
+/// The heads over the tallest list: the local rows', "Search" and
+/// "Quicklinks". An answer lists no quicklinks; a card waiting on rates
+/// pays for its head with `PENDING_ROWS` rows (`build`).
+pub const MAX_HEADS: u64 = 3
+/// The rows a card waiting on rates costs: its extra height and its head.
+pub const PENDING_ROWS: u64 = 2
+
+/// "settings" and "preferences", the words people type for Nanolight's Settings.
+const SETTINGS_WORDS: [str; 6] = ["settings", "preferences", "设置", "偏好设置", "系统设置", "nanolight 设置"]
+
+/// The card for the query's `words`, converting money by `rates` when in
+/// hand. Operators they end with are left off ("2 + 3 *", "500 usd to eur
+/// *"), so the card stays while the next number is typed.
+pub fn math(
+    words: str,
+    rates: Option<view nl.rates_table.Rates>,
+    last: Option<nl.answer_memory.Last>,
+) -> Option<nl.answer_memory.Resolved> {
+    let text = nl.calc.trim_ops(words).to_owned()
+    if last is .Some(l) && nl.answer_memory.leads(text) {
+        if nl.answer_memory.resolve(text, l, rates) is .Some(m) { return .Some(m) }
+    }
+    if nl.calc.eval(text) is .Some(v) { return .Some(nl.answer_memory.Resolved { text, answer: .Value(v) }) }
+    if nl.convert.answer(text, rates) is .Some(a) {
+        return .Some(nl.answer_memory.Resolved { text, answer: .Conversion(a) })
+    }
+    let .Some(l) = last else { return .None }
+    nl.answer_memory.resolve(text, l, rates)
+}
+
+/// What `build` lists rows from.
+pub struct Input {
+    /// The query's words: nothing blank at either end.
+    words: str
+    /// The last answer taken, and whether `words` are it, put in the field.
+    base: Option<nl.answer_memory.Last> = .None
+    carried: bool = false
+    index: view nl.launchers.Index
+    /// How often each thing was opened (panes, commands and files too): the
+    /// most opened apps and scripts are listed for no words.
+    tally: view nl.launchers.Tally
+    now: i64 = 0
+    /// Listed by name after the most opened, for no words.
+    starters: [str]
+    /// The quicklinks, the first a search for exactly the words.
+    quicklinks: [nl.web.Quicklink]
+    completions: [str]
+    /// Currency rates, when in hand, and whether fetching them failed.
+    rates: Option<view nl.rates_table.Rates> = .None
+    rates_failed: bool = false
+    /// Clipboard History can be opened: it is listed for a name's worth of
+    /// its name ("clip").
+    clip_on: bool = false
+    /// The files and folders file search found for the words.
+    found: view nl.files.List
+    /// The panes and the system commands this machine has.
+    panes: [nl.settings_panes.Pane]
+    commands: [nl.commands.Command]
+}
+
+pub struct Results {
+    rows: Vec<Row> = []
+    /// No query: the most opened are suggestions, nothing else is listed.
+    suggested: bool = false
+    /// The math's answer, as shown.
+    answer: str = ""
+    /// A whole answer in hexadecimal too ("0xC00"), else empty.
+    hex: str = ""
+    /// What Return copies; the expression as the card shows it, when it isn't
+    /// the query; and the line under the answer (a rate and its day).
+    copy: str = ""
+    expr: str = ""
+    note: str = ""
+    /// The answer, as the next query carries it on.
+    taken: Option<nl.answer_memory.Last> = .None
+    /// The words are a currency conversion: rates are needed (or may be stale).
+    need_rates: bool = false
+    /// Row 0 is a currency card still waiting for rates: nothing to copy yet.
+    pending: bool = false
+    /// The quicklink holding Google's completions, when listed (never with
+    /// a keyword).
+    google: Option<u64> = .None
+    /// The words went to one quicklink by its keyword.
+    keyed: Option<nl.web.Keyed> = .None
+}
+
+/// What a quicklink row searches for: the query's `words`, past any keyword.
+pub fn Results.argument(r: Results, words: str) -> view str {
+    let from: u64 = if r.keyed is .Some(k) { std.num.min(k.arg, words.len()) } else { 0 }
+    words[from..]
+}
+
+/// The row Return acts on when `sel` is chosen: a pending card has no
+/// action of its own, so the row under it stands in.
+pub fn Results.actionable(r: Results, sel: u64) -> u64 {
+    if r.pending && sel == 0 && r.rows.len() > 1 { return 1 }
+    std.num.min(sel, std.u64.saturating_sub(r.rows.len(), 1))
+}
+
+/// Lists what the words find among the apps and script commands (the most
+/// opened for no words) and the other local kinds, each lifted by how often
+/// it was opened, then the quicklinks and Google's completions.
+pub fn build(in: Input) -> Results {
+    let r = Results { suggested: in.words.is_empty() }
+    if in.words.is_empty() {
+        for it in in.index.suggestions(in.starters, in.tally, in.now, MAX_APPS) {
+            r.rows.push(launcher_row(it, nl.search.Match { score: 0 }))
+        }
+        return r
+    }
+    let card = if in.carried && in.base is .Some(b) {
+        Option.Some(nl.answer_memory.Resolved { text: in.words.clone(), answer: .Value(b.value) })
+    } else {
+        math(in.words, in.rates, in.base)
+    }
+    if card is .Some(m) {
+        match m.answer {
+            .Value(v) => r.calc_card(v, m.text, m.text != in.words)
+            .Conversion(a) => r.conversion_card(a, in.rates_failed)
+        }
+        r.rows.push(Row { kind: .Calc })
+        if in.carried { r.taken = in.base.clone() }
+    }
+    // An answer is the point: only what opens by name is listed with it.
+    // A card waiting on rates is not an answer yet.
+    let answered = card is .Some(_) && !r.pending
+    let keyed = nl.web.keyed(in.quicklinks, in.words)
+    let local = ranked_local(in, answered, keyed is .Some(_))
+    r.rows.append_move(move local)
+    if answered { return r }
+    let shown = in.quicklinks.len()
+    if shown > MAX_QUICKLINK_ROWS { shown = MAX_QUICKLINK_ROWS }
+    // Reserve the quicklinks and one completion before filling local rows.
+    let limit = MAX_ROWS - (if r.pending { PENDING_ROWS } else { 0 })
+    r.rows.truncate(limit - shown - 1)
+    // A keyword sends the rest of the words to its quicklink alone.
+    if keyed is .Some(k) {
+        r.keyed = keyed
+        r.rows.push(Row { kind: .Quicklink, item: k.ql })
+        return r
+    }
+    // The quicklinks, the first a search for what was typed, Google's
+    // completions (as many as leave room for the rest) under Google's.
+    let room = limit - r.rows.len() - shown
+    let said = in.completions.len()
+    if said < room { room = said }
+    if room > nl.suggest.MAX_ROWS { room = nl.suggest.MAX_ROWS }
+    r.google = nl.web.google(in.quicklinks[..shown])
+    for i in 0..shown {
+        r.rows.push(Row { kind: .Quicklink, item: i })
+        if r.google != .Some(i) { continue }
+        for j in 0..room { r.rows.push(Row { kind: .Suggest, item: j }) }
+    }
+    r
+}
+
+priv fn launcher_row(it: nl.launchers.Item, move found: nl.search.Match) -> Row {
+    match it {
+        .App(i) => Row { kind: .App, item: i, found }
+        .Script(i) => Row { kind: .Script, item: i, found }
+    }
+}
+
+/// The local rows, best first (of equals: apps, Nanolight's own, panes,
+/// commands, files). Beside an answer only what opens by name is listed;
+/// `keyed`, no system command. Nanolight's own row takes the place of panes
+/// and commands, and its own word puts it first, past a much-opened app's.
+priv fn ranked_local(in: Input, answered: bool, keyed: bool) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for f in in.index.rank(in.words, in.tally, in.now, MAX_APPS) { rows.push(launcher_row(f.item, f.found.clone())) }
+    let own = false
+    if asks_settings(in.words) {
+        rows.push(Row { kind: .Settings, found: nl.search.score(in.words, "Settings") ?? nl.search.Match { score: 0 } })
+        own = true
+    }
+    if in.clip_on && in.words.len() >= 3 && nl.search.score(in.words, CLIPBOARD_TITLE) is .Some(m) {
+        // Not for a stray letter or two.
+        if m.score >= nl.search.MIN_LOOSE {
+            rows.push(Row { kind: .Clipboard, found: m })
+            own = true
+        }
+    }
+    if !answered && !own {
+        for x in nl.settings_panes.rank(in.words, in.panes, in.tally.counts, MAX_PANES) {
+            rows.push(Row { kind: .Pane, item: x.index, found: x.found.clone() })
+        }
+        if !keyed {
+            for x in nl.commands.rank(in.words, in.commands, in.tally.counts, MAX_COMMANDS) {
+                rows.push(Row { kind: .Command, item: x.index, found: x.found.clone() })
+            }
+        }
+    }
+    if !answered {
+        // Files compete by their names' match; a path typed out that exists leads.
+        for i in 0..in.found.entries.len() {
+            let e: view nl.files.Entry = in.found.entries[i]
+            let m = e.found.clone()
+            m.score += nl.search.lift(in.tally.counts.of(e.path))
+            rows.push(Row { kind: .File, item: i, found: m })
+        }
+    }
+    let first: Option<Kind> = if std.text.eq_ignore_ascii_case(in.words, SETTINGS_WORDS[0]) {
+        .Some(.Settings)
+    } else if std.text.eq_ignore_ascii_case(in.words, "clip") {
+        .Some(.Clipboard)
+    } else {
+        .None
+    }
+    rows.sort_by { a, b =>
+        let a_first = first == .Some(a.kind)
+        let b_first = first == .Some(b.kind)
+        if a_first != b_first { if a_first { .Less } else { .Greater } } else { b.found.score.cmp(a.found.score) }
+    }
+    rows
+}
+
+priv fn asks_settings(words: str) -> bool {
+    for w in SETTINGS_WORDS {
+        if std.text.eq_ignore_ascii_case(words, w) { return true }
+    }
+    false
+}
+
+/// The math's card for `v`: shown, copied, in hexadecimal when whole,
+/// and, when `text` is the start of a longer query, the expression so far.
+priv fn Results.calc_card(mut r: Results, v: f64, text: str, show_expr: bool) {
+    r.answer = nl.calc.format(v, true)
+    r.copy = nl.calc.format(v, false)
+    r.taken = .Some(nl.answer_memory.Last { value: v })
+    if show_expr { r.expr = text.clone() }
+    if v >= 0.0 && v < nl.calc.WHOLE_BELOW && v == std.f64.round(v) {
+        r.hex = "0x${std.text.fmt_hex_u64_upper(v.to_u64(), 1)}"
+    }
+}
+
+/// A conversion's card, saying so when the rates `failed`. A copied value
+/// takes the room the shown one does, so both take the same form.
+priv fn Results.conversion_card(mut r: Results, a: nl.convert.Answer, failed: bool) {
+    let room = nl.convert.NUMBER_LEN
+    match a {
+        .Unit(u) => {
+            r.taken = .Some(nl.answer_memory.Last { value: u.value, unit: .Some(u.to.clone()) })
+            r.answer = nl.convert.format_unit(u, true)
+            r.copy = nl.convert.format_unit_value(u.value, false)
+            r.expr = "${nl.calc.format(u.amount, true, room)} ${u.from}"
+        }
+        .Money(m) => {
+            r.taken = .Some(nl.answer_memory.Last { value: m.value })
+            r.need_rates = true
+            r.answer = "${nl.convert.format_money(m.value, true)} ${m.to}"
+            r.copy = nl.convert.format_money(m.value, false)
+            r.expr = "${nl.calc.format(m.amount, true, room)} ${m.from}"
+            r.note = nl.convert.rate_line(m)
+        }
+        .Pending => {
+            r.need_rates = true
+            r.pending = true
+            r.answer = if failed { "Rates unavailable" } else { "Loading rates…" }
+        }
+    }
+}
+
+/// The header above row `i`, if a section starts there.
+pub fn Results.section(r: Results, i: u64) -> Option<str> {
+    let name = r.section_name(i)
+    if i > 0 && r.section_name(i - 1) == name { .None } else { .Some(name) }
+}
+
+priv fn Results.section_name(r: Results, i: u64) -> str {
+    let j = i
+    while j > 0 && r.rows[j].kind.section() == .Above { j -= 1 }
+    match r.rows[j].kind.section() {
+        .Card => "Calculator"
+        .Local => if r.suggested { "Suggestions" } else { "Results" }
+        .Web | .Above => if r.rows[j].item == 0 { "Search" } else { "Quicklinks" }
+    }
+}

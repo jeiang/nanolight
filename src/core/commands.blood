@@ -1,0 +1,167 @@
+/// System commands (sleep, lock, volume, dark mode), built in and found like
+/// apps. Each is written once, with each OS's fixed argument lists (nothing a
+/// user types reaches them, and no shell runs them); a command whose program
+/// is not on the PATH is never listed.
+///
+/// Windows has no volume commands: Windows offers none without a third-party
+/// tool or an audio API. Its Sleep hibernates instead when hibernation is on
+/// (`SetSuspendState`'s documented behavior).
+namespace nl.commands
+
+/// A command as an OS may list it.
+pub struct Candidate {
+    name: str
+    /// Other words for it, matched a little lower than its name.
+    keywords: Vec<str>
+    /// Argument lists to try in order: the first whose program is there runs.
+    runs: Vec<Vec<str>>
+}
+
+/// A command as this machine lists it.
+pub struct Command { name: str, keywords: Vec<str>, argv: Vec<str> }
+
+/// What its runs are counted under.
+pub fn Command.key(c: Command) -> str { "command:${c.name}" }
+
+/// The command as listed when its `run`th program is the one there.
+pub fn Candidate.with_run(c: Candidate, run: u64) -> Command {
+    Command { name: c.name.clone(), keywords: c.keywords.clone(), argv: c.runs[run].clone() }
+}
+
+/// Absolute, so a rundll32.bat in the working directory is never found first.
+const RUNDLL32: str = "C:\\Windows\\System32\\rundll32.exe"
+
+priv fn one(move argv: Vec<str>) -> Vec<Vec<str>> { [argv] }
+
+priv fn apple_script(line: str) -> Vec<Vec<str>> { one(["osascript", "-e", line.clone()]) }
+
+/// The commands of an OS, in the order it lists them.
+pub fn table(os: std.os.Os) -> Vec<Candidate> {
+    match os {
+        .MacOs => mac()
+        .Windows => windows()
+        _ => linux()
+    }
+}
+
+const LEVELS: [u64; 5] = [0, 25, 50, 75, 100]
+
+priv fn sound(more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["volume", "audio", "sound"]
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+priv fn mac() -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for v in LEVELS {
+        out.push(Candidate {
+            name: "Set Volume to ${v}%", keywords: sound(["volume $v"])
+            runs: apple_script("set volume output volume $v")
+        })
+    }
+    out.push(Candidate {
+        name: "Toggle Dark Mode", keywords: ["appearance", "theme", "light mode"]
+        runs: apple_script("tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode")
+    })
+    out.push(Candidate { name: "Mute", keywords: sound([]), runs: apple_script("set volume output muted true") })
+    out.push(Candidate { name: "Unmute", keywords: sound([]), runs: apple_script("set volume output muted false") })
+    out.push(Candidate { name: "Sleep", keywords: ["suspend"], runs: one(["pmset", "sleepnow"]) })
+    out.push(Candidate {
+        name: "Sleep Display", keywords: ["display off", "screen off"], runs: one(["pmset", "displaysleepnow"])
+    })
+    out.push(Candidate {
+        name: "Empty Trash", keywords: ["bin", "delete"], runs: apple_script("tell application \"Finder\" to empty trash")
+    })
+    out
+}
+
+priv fn linux() -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for v in LEVELS {
+        let share = if v == 100 { "1.00" } else if v == 0 { "0.00" } else { "0.$v" }
+        out.push(Candidate { name: "Set Volume to ${v}%", keywords: sound(["volume $v"]), runs: [
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", share],
+            ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "${v}%"],
+        ] })
+    }
+    for m in [("Mute", "1"), ("Unmute", "0")] {
+        out.push(Candidate { name: m.0.clone(), keywords: sound([]), runs: [
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", m.1.clone()],
+            ["pactl", "set-sink-mute", "@DEFAULT_SINK@", m.1.clone()],
+        ] })
+    }
+    out.push(Candidate { name: "Sleep", keywords: ["suspend"], runs: one(["systemctl", "suspend"]) })
+    out.push(Candidate { name: "Lock Screen", keywords: ["lock"], runs: one(["loginctl", "lock-session"]) })
+    for m in [("Dark Mode", "prefer-dark"), ("Light Mode", "default")] {
+        let argv: Vec<str> = ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", m.1.clone()]
+        out.push(Candidate { name: m.0.clone(), keywords: ["appearance", "theme"], runs: one(argv) })
+    }
+    out
+}
+
+priv fn windows() -> Vec<Candidate> {
+    [
+        // It hibernates when hibernation is on.
+        Candidate {
+            name: "Sleep", keywords: ["suspend", "hibernate"]
+            runs: one([RUNDLL32.clone(), "powrprof.dll,SetSuspendState", "0,1,0"])
+        }
+        Candidate {
+            name: "Lock Screen", keywords: ["lock"], runs: one([RUNDLL32.clone(), "user32.dll,LockWorkStation"])
+        }
+    ]
+}
+
+/// The commands `query` asks for, best first (table order among equals),
+/// lifted by how often each was run.
+pub fn rank(query: str, commands: [Command], counts: nl.launch_counts.Counts, max: u64) -> Vec<nl.search.Ranked> {
+    let q = nl.text.trim(query, " ").to_owned()
+    let top = nl.search.Top { max }
+    if q.len() < 2 { return top.out }
+    for i in 0..commands.len() {
+        let c: view Command = commands[i]
+        let .Some(m) = nl.search.score_named(q, c.name, c.keywords, nl.search.MIN_LOOSE) else { continue }
+        m.score += nl.search.lift(counts.of(c.key()))
+        top.offer(nl.search.Ranked { index: i, found: m })
+    }
+    top.out
+}
+
+/// Every command of `os`, as if each one's first program were there.
+fn every(os: std.os.Os) -> Vec<Command> { [c.with_run(0) for c in table(os)] }
+
+test "every table has named commands with fixed, non-empty argument lists" {
+    for os in [std.os.Os.MacOs, std.os.Os.Linux, std.os.Os.Windows] {
+        let names: Set<str> = Set.new()
+        for c in table(os) {
+            assert names.insert(c.name.clone()) && !c.runs.is_empty()
+            for argv in c.runs {
+                for a in argv { assert !a.is_empty() }
+                assert !argv.is_empty()
+            }
+        }
+    }
+    let quiet = [c.runs[0][3].clone() for c in table(.Linux) if c.name == "Set Volume to 25%"]
+    assert quiet == ["0.25"]
+}
+
+priv fn names(query: str, os: std.os.Os, max: u64) -> str {
+    let all = every(os)
+    let out = ""
+    for r in rank(query, all, nl.launch_counts.Counts {}, max) { out.push("${all[r.index].name};") }
+    out
+}
+
+test "commands are ranked like apps, and capped by the room given" {
+    for os in [std.os.Os.MacOs, std.os.Os.Linux, std.os.Os.Windows] { assert names("sleep", os, 1) == "Sleep;" }
+    assert names("lock", .MacOs, 3) == "" && names("lock", .Linux, 1) == "Lock Screen;"
+    assert names("sleep display", .MacOs, 1) == "Sleep Display;"
+    // Both are found for "mute", the exact name first.
+    assert names("mute", .MacOs, 3) == "Mute;Unmute;"
+    // A cap: the first of equals, in table order.
+    assert names("volume", .MacOs, 1) == "Set Volume to 0%;" && names("volume", .MacOs, 0) == ""
+    assert names("volume 25", .Linux, 1) == "Set Volume to 25%;" && names("volume", .Windows, 3) == ""
+    // Not for one letter or loose letters.
+    assert names("s", .MacOs, 3) == "" && names("qzx", .MacOs, 3) == ""
+}

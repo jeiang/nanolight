@@ -6,6 +6,7 @@
 /// with numbers grouped by commas ("1,500"), as amounts are written.
 namespace nl.calc
 
+@derive(Copy)
 priv enum Stop { Syntax, Domain, Depth }
 
 /// The most values, and the most pending operators and open parentheses,
@@ -112,6 +113,7 @@ priv struct Open { func: Option<Func> = .None, negate: bool }
 @derive(Copy)
 priv enum Entry { Op(Op), Open(Open) }
 
+@derive(Copy)
 priv enum Word { Constant(f64), Func(Func) }
 
 /// A value worked out so far; `percent` when it was written with a `%`.
@@ -362,7 +364,7 @@ priv fn read_number(text: str) -> Option<f64> {
             if !between { return .None }
             continue
         }
-        plain.push_byte(c)
+        plain.push(text[i..i + 1])
     }
     (try std.num.parse_f64(plain)).ok()
 }
@@ -391,6 +393,7 @@ pub fn eval(query: str) -> Option<f64> {
 }
 
 /// The math a text starts with, and what follows it.
+@derive(Copy)
 pub struct Lead { value: f64, rest: view str }
 
 /// The math `s` starts with and what follows it: "35 * 7 ttd" is 245,
@@ -453,7 +456,7 @@ pub fn group(text: str) -> str {
     let out = if text.starts_with("-") { "-" } else { "" }
     for i in 0..body.len() {
         if i < int_end && i > 0 && (int_end - i) % 3 == 0 { out.push(",") }
-        out.push_byte(body.byte(i))
+        out.push(body[i..i + 1])
     }
     out
 }

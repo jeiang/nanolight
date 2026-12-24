@@ -1,0 +1,86 @@
+/// An answer taken with Return or Tab lasts in memory until the app quits.
+namespace nl.answer_memory
+
+pub struct Last { value: f64, unit: Option<str> = .None }
+pub enum Answer { Value(f64), Conversion(nl.convert.Answer) }
+/// `text` as the card shows it, and what it works out to.
+pub struct Resolved { text: str, answer: Answer }
+
+/// Whether `text` carries the last answer on: it starts with an operator,
+/// a minus only before a space ("- 5", not "-5").
+pub fn leads(text: str) -> bool {
+    let n = nl.calc.op_len(text)
+    if n == 0 { return false }
+    let minus = text.starts_with("-") || text.starts_with("−")
+    !minus || (text.len() > n && text.byte(n) == ' ')
+}
+
+pub fn resolve(text: str, last: Last, rates: Option<view nl.rates_table.Rates>) -> Option<Resolved> {
+    let shown = nl.calc.format(last.value, true)
+    if nl.calc.op_len(text) > 0 {
+        let .Some(v) = nl.calc.carry(last.value, text) else { return .None }
+        return .Some(Resolved { text: "$shown $text", answer: .Value(v) })
+    }
+    let exact = ""
+    exact.push_f64_shortest(last.value)
+    if substitute(text, "($exact)") is .Some(math) {
+        if nl.calc.eval(math) is .Some(v) {
+            return .Some(Resolved { text: substitute(text, shown) ?? text.clone(), answer: .Value(v) })
+        }
+        let .Some(a) = nl.convert.answer(math, rates) else { return .None }
+        return .Some(Resolved { text: text.clone(), answer: .Conversion(a) })
+    }
+    let .Some(unit) = last.unit else { return .None }
+    if !nl.text.starts_with_fold(text, "to ") && !nl.text.starts_with_fold(text, "in ") { return .None }
+    let .Some(a) = nl.convert.answer("($exact) $unit $text", rates) else { return .None }
+    .Some(Resolved { text: text.clone(), answer: .Conversion(a) })
+}
+
+/// Whether the word "ans" is at byte `i` of `text`.
+priv fn ans_at(text: str, i: u64) -> bool {
+    if i + 3 > text.len() || std.text.ascii_lower(text.byte(i)) != 'a' { return false }
+    if std.text.ascii_lower(text.byte(i + 1)) != 'n' || std.text.ascii_lower(text.byte(i + 2)) != 's' { return false }
+    !(i > 0 && in_word(text.byte(i - 1))) && !(i + 3 < text.len() && in_word(text.byte(i + 3)))
+}
+
+priv fn in_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// `text` with `value` for each "ans"; none when it has none.
+priv fn substitute(text: str, value: str) -> Option<str> {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if i < from || !ans_at(text, i) { continue }
+        out.push(text[from..i])
+        out.push(value)
+        from = i + 3
+    }
+    if from == 0 { return .None }
+    out.push(text[from..])
+    .Some(out)
+}
+
+priv fn value_of(text: str, last: Last) -> f64 {
+    match resolve(text, last, .None) {
+        .Some(Resolved { answer: .Value(v), .. }) => v
+        .Some(Resolved { answer: .Conversion(.Unit(u)), .. }) => u.value
+        _ => 0.0
+    }
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-6 }
+
+test "continuations use the exact answer and only substitute whole words" {
+    let third = Last { value: 1.0 / 3.0 }
+    assert near(value_of("* 3", third), 1.0) && near(value_of("ans * 3", third), 1.0)
+    let negative = Last { value: -5.0 }
+    assert value_of("ans^2", negative) == 25.0 && value_of("^2", negative) == 25.0
+    let last = Last { value: 50.0 }
+    let .Some(r) = resolve("- 10%", last, .None) else { assert false; return }
+    assert r.text == "50 - 10%" && value_of("- 10%", last) == 45.0
+    assert leads("- 5") && !leads("-5") && !leads("-2*2")
+    for q in ["fans * 2", "answers * 2", "ans", "/0", "* safari"] { assert resolve(q, last, .None) is .None }
+    assert near(value_of("ans km to mi", Last { value: 5.0 }), 3.1068559612)
+    assert near(value_of("to ft", Last { value: 3.106855961186669, unit: .Some("mi") }), 16404.199475065616)
+    assert resolve("to kg", Last { value: 5.0, unit: .Some("mi") }, .None) is .None
+}
