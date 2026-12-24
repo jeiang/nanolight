@@ -204,7 +204,7 @@ pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Ms
     keys.push(nl.chrome.close_key())
     let count = if s.store is .Some(store) { " · ${store.len()}" } else { "" }
     let words = if s.note.is_empty() { "${nl.results.CLIPBOARD_TITLE}$count" } else { s.note.clone() }
-    nl.chrome.footer(mut v, c, keys) { mut v => nl.chrome.caption(mut v, c, words) }
+    nl.chrome.footer(mut v, c, keys) { mut v => nl.chrome.caption(mut v, c, p.mark, words) }
 }
 
 priv fn rows(s: State, now: i64, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {

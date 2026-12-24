@@ -1,0 +1,33 @@
+/// Pictures the window holds, uploaded once at the sizes they are drawn at:
+/// ui draws them without mipmaps.
+namespace nl.pictures
+
+/// The app's own picture, in the footer and in the welcome; drawn as nothing
+/// until it is uploaded.
+@derive(Copy)
+pub struct Mark {
+    small: ui.ImageId = ui.ImageId { raw: 0 }
+    large: ui.ImageId = ui.ImageId { raw: 0 }
+}
+
+pub const SMALL: f32 = 16.0
+pub const LARGE: f32 = 56.0
+
+pub fn mark(mut w: ui.Window, png: [u8]) -> Mark needs { ui.WindowHost, std.Log } {
+    try {
+        let whole = image.decode(png, image.Caps.default())?
+        Mark { small: upload(mut w, whole, SMALL)?, large: upload(mut w, whole, LARGE)? }
+    } catch {
+        e => {
+            std.Log.warn("the app's icon could not be drawn: ${e}")
+            Mark {}
+        }
+    }
+}
+
+/// `whole` for a square `points` wide, at two pixels a point.
+priv fn upload(mut w: ui.Window, whole: view image.Image, points: f32) -> ui.ImageId needs { ui.WindowHost } fails { image.Error } {
+    let px = (points * 2.0).to_u32()
+    let fitted = image.resize(whole, px, px)?
+    w.upload_image(fitted.pixels.view_of(), px.to_u64(), px.to_u64())
+}

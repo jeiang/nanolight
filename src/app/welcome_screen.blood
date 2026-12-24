@@ -108,7 +108,7 @@ pub fn height(s: State) -> f32 {
 pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
     v.col("page", ui.Box { h: .Fill }) { mut v =>
         match p.welcome.step {
-            .Key => key_step(p.welcome, c, mut v)
+            .Key => key_step(p.welcome, p.mark, c, mut v)
             .Try => try_step(p.welcome, c, mut v)
             .Done => done_step(p, c, mut v)
         }
@@ -139,10 +139,10 @@ pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Ms
     }
 }
 
-priv fn key_step(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+priv fn key_step(s: State, mark: nl.pictures.Mark, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
     let pad = ui.Insets { left: 28.0, right: 28.0, top: 28.0, bottom: 22.0 }
     v.row("top", ui.Box { gap: 16.0, align: .Center, pad }) { mut v =>
-        nl.chrome.app_icon(mut v, 56.0)
+        v.image("app-icon", ui.Size { w: nl.pictures.LARGE, h: nl.pictures.LARGE }, mark.large)
         nl.chrome.say(mut v, "title", "Welcome to ${nl.chrome.APP_NAME}", nl.chrome.Ink { size: 22.0, face: ui.FACE_SEMIBOLD, color: c.text })
     }
     nl.chrome.hairline(mut v, "line", c)

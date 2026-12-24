@@ -149,7 +149,7 @@ priv fn launcher(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.pan
     }
     let keys = foot_keys(p)
     nl.chrome.footer(mut v, c, keys) { mut v =>
-        nl.chrome.caption(mut v, c, if p.note.is_empty() { nl.chrome.APP_NAME } else { p.note })
+        nl.chrome.caption(mut v, c, p.mark, if p.note.is_empty() { nl.chrome.APP_NAME } else { p.note })
         gear(c, mut v)
     }
 }

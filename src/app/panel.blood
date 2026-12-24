@@ -147,6 +147,7 @@ pub struct Panel {
     now: i64 = 0
     dark: bool = true
     theme: nl.palette.Theme = .System
+    mark: nl.pictures.Mark = nl.pictures.Mark {}
     asks: Vec<Ask> = []
 
     // What rows are listed from.

@@ -117,14 +117,9 @@ pub fn footer<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, keys: Vec<FootKey
 }
 
 /// The app's icon and `words`, at the footer's left.
-pub fn caption<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, words: str) {
-    app_icon(mut v, 16.0)
+pub fn caption<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, mark: nl.pictures.Mark, words: str) {
+    v.image("app-icon", ui.Size { w: nl.pictures.SMALL, h: nl.pictures.SMALL }, mark.small)
     say_cut(mut v, "caption", words, Ink { size: 12.0, face: ui.FACE_MEDIUM, color: p.detail() })
-}
-
-/// The app's own icon: its bundle's, on a Mac.
-pub fn app_icon<Msg>(mut v: ui.View<Msg>, size: f32) {
-    v.icon("app-icon", "/Applications/Nanolight.app", ui.Size { w: size, h: size }, ui.IconSpec { kind: .File, tint: .Native {} })
 }
 
 /// The chevron that takes a screen away.

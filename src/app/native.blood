@@ -5,6 +5,7 @@ pub shareable extern service Os {
     fn blob_len(blob: u64) -> u64 = "nl_blob_len";
     fn blob_code(blob: u64) -> i64 = "nl_blob_code";
     fn blob_take(blob: u64, mut into: [u8]) = "nl_blob_take";
+    fn icon() -> u64 = "nl_icon";
     fn wake(host: u64) = "nl_wake";
     fn ring() = "nl_ring";
     fn next_event() -> u64 = "nl_next_event";
@@ -59,6 +60,9 @@ priv fn take(handle: u64) -> Option<Blob> needs { Os } {
     Os.blob_take(handle, mut bytes)
     .Some(Blob { code, bytes })
 }
+
+/// The app's own picture, as PNG.
+pub fn icon() -> Vec<u8> needs { Os } { if take(Os.icon()) is .Some(b) { b.bytes.clone() } else { [] } }
 
 pub fn Blob.text(b: Blob) -> str { std.text.from_utf8_lossy(b.bytes.view_of()) }
 

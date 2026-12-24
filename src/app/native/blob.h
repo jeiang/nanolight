@@ -30,6 +30,13 @@ void nl_blob_take(uint64_t h, uint8_t *into, size_t n) {
     free(b);
 }
 
+uint64_t nl_icon(void) {
+    static const uint8_t png[] = {
+#embed "icon-256.png"
+    };
+    return blob(0, png, sizeof png);
+}
+
 // A request out, and its answer once `fetch_done` was called, on any thread.
 typedef struct { _Atomic uint64_t answer; } Fetch;
 

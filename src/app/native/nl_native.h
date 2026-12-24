@@ -15,6 +15,9 @@ uint64_t nl_blob_len(uint64_t blob);
 int64_t nl_blob_code(uint64_t blob);
 void nl_blob_take(uint64_t blob, uint8_t *into, size_t n);
 
+// The app's own picture, as PNG.
+uint64_t nl_icon(void);
+
 // ----- what happens outside the panel -----
 enum {
     NL_MENU = 1,     // a menu item was chosen: its name

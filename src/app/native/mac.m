@@ -4,6 +4,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 
 static NSString *str(const uint8_t *bytes, size_t len) {
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
@@ -81,8 +82,15 @@ static NSWindow *panel(void) {
     return nil;
 }
 
+static NSInteger window_level(NSView *view, SEL cmd) { return view.window.level; }
+
 void nl_prepare(void) {
-    @autoreleasepool { [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]; }
+    @autoreleasepool {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        // An input method's candidates (Pinyin's row of characters) are at level
+        // 20, behind the panel, unless its view says how high it is.
+        class_addMethod(NSClassFromString(@"UiMetalView"), @selector(windowLevel), (IMP)window_level, "q@:");
+    }
 }
 
 void nl_screen(float *into, size_t n) {

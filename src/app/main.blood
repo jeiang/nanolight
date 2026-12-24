@@ -99,7 +99,11 @@ priv fn live(move a: nl.app.App) needs { nl.kv.Store, nl.native.Os, nl.work.Work
             begun = true
             nl.native.Os.prepare()
             nl.native.Os.wake(r.window_handle(ui.app.MAIN))
-            r.with_window(ui.app.MAIN, { mut w => { let _ = w.set_glass(glass(a.panel.dark)) } })
+            r.with_window(ui.app.MAIN, { mut w =>
+                let _ = w.set_glass(glass(a.panel.dark))
+                let _ = w.set_window_level(.PopUp)
+                a.panel.mark = nl.pictures.mark(mut w, nl.native.icon().view_of())
+            })
             a.begin()
             r.invalidate(ui.app.MAIN)
         }
