@@ -1,6 +1,6 @@
 /// A table of currency rates (the JSON of
 /// github.com/fawazahmed0/exchange-api: lowercase codes, each worth of one
-/// USD). Fetching and keeping it is rates.blood's; converting by it,
+/// USD). Fetching and keeping it is rates_feed.blood's; converting by it,
 /// convert.blood's.
 namespace nl.rates_table
 

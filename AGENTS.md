@@ -1,5 +1,5 @@
 # nanolight
 
-Zig code follows `docs/TIGER_STYLE.md`; `zig build lint` checks the rules a
-machine can. Run it and `zig build test` before committing Zig changes.
-README.md's Build section lists the other steps.
+Run `blood lint src tools` and `blood test` before committing Blood changes, one
+after the other: two at once cancel each other. README.md's Build section has the
+setup and the other commands.

@@ -31,7 +31,7 @@ void nl_blob_take(uint64_t h, uint8_t *into, size_t n) {
 
 uint64_t nl_icon(void) {
     static const uint8_t png[] = {
-#embed "icon-256.png"
+#embed "../../icon-256.png"
     };
     return blob(0, png, sizeof png);
 }
