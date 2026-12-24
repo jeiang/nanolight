@@ -1,5 +1,5 @@
-/// What this build is. A release writes its version here (tools/stamp.blood),
-/// and the Nix packages set `NIX`.
+/// What this build is. A release writes its version here
+/// (tools/packaging.blood), and the Nix packages theirs, and `NIX` (nix/source.nix).
 namespace nl.build
 
 /// As the app shows it: X.Y.Z of a release. Any other build says it is none,

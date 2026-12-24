@@ -1,23 +1,26 @@
 {
   lib,
-  stdenv,
+  clangStdenv,
   callPackage,
 }: let
-  source = callPackage ./source.nix {};
+  source = callPackage ./source.nix {stdenv = clangStdenv;};
 in
-  stdenv.mkDerivation {
+  clangStdenv.mkDerivation {
     pname = "nanolight-server";
     inherit (source) version src;
 
-    nativeBuildInputs = [source.zig.hook];
+    nativeBuildInputs = [source.blood];
+    env.BLOOD_CC = "${source.cc []}/bin/cc";
 
-    # Only the `server` step: the client is not built.
-    dontUseZigBuild = true;
-    dontUseZigInstall = true;
-    postConfigure = source.seedZigDeps;
+    postConfigure = source.configure;
+    buildPhase = ''
+      runHook preBuild
+      BLOOD_CPU=generic blood build nl.server_main.main -o nanolight-server
+      runHook postBuild
+    '';
     installPhase = ''
       runHook preInstall
-      zig build server -j$NIX_BUILD_CORES "$zigDefaultCpuFlag" "$zigDefaultOptimizeFlag" --prefix $out
+      install -D nanolight-server $out/bin/nanolight-server
       runHook postInstall
     '';
 
@@ -25,6 +28,6 @@ in
       description = "Sync server for Nanolight";
       license = lib.licenses.mit;
       mainProgram = "nanolight-server";
-      platforms = lib.platforms.linux ++ lib.platforms.darwin;
+      platforms = lib.platforms.linux ++ ["aarch64-darwin"];
     };
   }
