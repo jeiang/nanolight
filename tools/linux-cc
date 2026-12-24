@@ -1,0 +1,8 @@
+#!/bin/sh
+# The C compiler of the Linux builds: BLOOD_CC=tools/linux-cc.
+#
+# Blood refuses inline assembly in every package it fetches, and ui names the
+# libraries it links to in some, on ELF. Without __ELF__ it names none:
+# src/app/package.blood does. Blood also clears CPATH, so what isn't in the
+# system's own folders is said in NL_CFLAGS.
+exec "${NL_CLANG:-clang}" -Qunused-arguments -U__ELF__ $NL_CFLAGS "$@"

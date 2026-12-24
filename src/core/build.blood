@@ -2,7 +2,8 @@
 /// and the Nix packages set `NIX`.
 namespace nl.build
 
-/// As the app shows it: X.Y.Z.
-pub const VERSION: str = "0.1.0"
+/// As the app shows it: X.Y.Z of a release. Any other build says it is none,
+/// and so isn't replaced by the newest release.
+pub const VERSION: str = "0.1.0-dev"
 /// The Nix modules own the key, startup and updates: no updater, no login item.
 pub const NIX: bool = false

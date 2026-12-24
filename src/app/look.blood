@@ -1,0 +1,89 @@
+/// The panel's look on Linux, read once as it starts. `theme.json` in
+/// `$XDG_CONFIG_HOME/nanolight` (or `~/.config/nanolight`), if there, sets the
+/// colors (while the theme in Settings is System), the corners and the font.
+/// Anything can write it: Omarchy's sync writes its theme, Hyprland's rounding
+/// and its font. Without it the panel is dark when the desktop says it is.
+///
+///     { "dark": true, "background": "#1a1b26", "foreground": "#a9b1d6",
+///       "muted": "#565f89", "selection": "#283457", "rounding": 10,
+///       "font": "JetBrainsMono Nerd Font" }
+namespace nl.look
+
+pub struct Look {
+    dark: bool = false
+    palette: Option<nl.palette.Palette> = .None
+    radius: f32 = nl.chrome.RADIUS
+    font: Option<str> = .None
+}
+
+@derive(std.Json)
+struct File {
+    dark: bool = true
+    background: str = "#1b1b1c"
+    foreground: str = "#eeeeee"
+    muted: str = "#b5b5b5"
+    selection: str = ""
+    rounding: Option<f32> = .None
+    font: Option<str> = .None
+}
+
+/// None but on Linux.
+pub fn read() -> Option<Look> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if nl.platform.mac() || nl.platform.windows() { return .None }
+    if from_file() is .Some(l) { return .Some(l) }
+    .Some(Look { dark: desktop_dark() })
+}
+
+priv fn from_file() -> Option<Look> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(nl.dirs.config_home()?, "nanolight/theme.json")
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, 4096)).ok()?
+    parse(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// The look a theme.json describes; none if it isn't one.
+priv fn parse(text: str) -> Option<Look> {
+    let f = (try std.json.decode<File>(text)).ok()?
+    let (fill, ink) = (color(f.background)?, color(f.foreground)?)
+    // Hairlines, rims and tiles stay the tints of the text's side, so they suit
+    // whatever the background is.
+    let p = nl.palette.Palette { fill, text: ink, ..nl.palette.of(f.dark, .System) }
+    p.sub = color(f.muted) ?? p.soft(ink, 0.7)
+    if color(f.selection) is .Some(c) { p.sel = c }
+    let radius = if f.rounding is .Some(r) { std.num.clamp(r, 0.0, 32.0) } else { nl.chrome.RADIUS }
+    .Some(Look { dark: f.dark, palette: .Some(p), radius, font: f.font })
+}
+
+/// "#1a1b26", with or without its #.
+priv fn color(s: str) -> Option<ui.Color> {
+    let digits = if s.starts_with("#") { s[1..].clone() } else { s.clone() }
+    if digits.len() != 6 { return .None }
+    .Some(nl.palette.hex((try std.num.parse_u64_radix(digits, 16)).ok()?.to_u32()))
+}
+
+/// Whether `$GTK_THEME` or the desktop's own settings say it is dark.
+priv fn desktop_dark() -> bool needs { std.sys.Env, std.sys.Process } {
+    let named = std.sys.Env.var("GTK_THEME") ?? ""
+    is_dark(named) || is_dark(setting("color-scheme")) || is_dark(setting("gtk-theme"))
+}
+
+/// "prefer-dark", "Adwaita-dark", "Arc-Dark".
+priv fn is_dark(said: str) -> bool { std.text.ascii_lower_str(said).contains("dark") }
+
+priv fn setting(key: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "gsettings", args: ["get", "org.gnome.desktop.interface", key.clone()], cwd: ""
+        stdout: .Capture, stderr: .Null, timeout_ns: 2_000_000_000
+    }
+    if (try std.sys.Process.run(cmd)).ok() is .Some(out) { out.stdout.clone() } else { "" }
+}
+
+test "theme.json sets the colors, the corners and the font" {
+    let l = parse("{ \"dark\": true, \"background\": \"#1a1b26\", \"foreground\": \"#a9b1d6\", \"muted\": \"#565f89\", \"accent\": \"#7aa2f7\", \"selection\": \"#283457\", \"rounding\": 10, \"font\": \"JetBrainsMono Nerd Font\" }")
+    let .Some(Look { palette: .Some(p), radius, dark, font }) = l else { assert false; return }
+    assert p.fill == nl.palette.hex(0x1a1b26) && p.text == nl.palette.hex(0xa9b1d6) && p.sel == nl.palette.hex(0x283457)
+    assert radius == 10.0 && dark && font == .Some("JetBrainsMono Nerd Font")
+    // An empty object is the defaults; not JSON is no look at all.
+    assert parse("{}") is .Some(d) && d.radius == nl.chrome.RADIUS
+    assert parse("nonsense") is .None
+    assert parse("{ \"rounding\": 90 }") is .Some(wide) && wide.radius == 32.0
+}

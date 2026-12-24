@@ -263,7 +263,7 @@ priv fn detail(e: nl.clipboard.Entry, now: i64, c: nl.palette.Palette, mut v: ui
             let shown = first_lines(e.text)
             for i in 0..shown.len() {
                 let more = i + 1 == DETAIL_LINES && shown[i] == "…"
-                let ink = v.style(nl.chrome.Ink { size: 12.5, face, color: if more { c.sub } else { c.text } }.style())
+                let ink = v.style(nl.chrome.Ink { size: 12.5, face, color: if more { c.sub } else { c.text } }.style(shown[i]))
                 v.text_box("line$i", if shown[i].is_empty() { " " } else { shown[i] }, .Fill, nl.chrome.fixed(16.0), ink)
             }
         }

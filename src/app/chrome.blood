@@ -32,16 +32,24 @@ pub fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
 @derive(Copy)
 pub struct Ink { size: f32 = 13.5, face: u8 = 0u8, color: ui.Color }
 
-pub fn Ink.style(i: Ink) -> ui.Style { ui.Style { font: ui.Font.sized(i.size, i.face), color: .Some(i.color) } }
+pub fn Ink.style(i: Ink, text: str) -> ui.Style {
+    ui.Style { font: ui.Font.sized(i.size, face(text, i.face)), color: .Some(i.color) }
+}
+
+/// The face for `text`: `f`, but on Linux, where ui falls back to one font for
+/// what that one lacks, Chinese, Japanese and Korean have their own (nl.main).
+pub fn face(text: str, f: u8) -> u8 {
+    if !nl.platform.mac() && !nl.platform.windows() && nl.text.has_cjk(text) { ui.FACE_USER } else { f }
+}
 
 /// `text`, as wide as it is.
 pub fn say<Msg>(mut v: ui.View<Msg>, key: str, text: str, ink: Ink) {
-    v.text(key, text, v.style(ink.style()))
+    v.text(key, text, v.style(ink.style(text)))
 }
 
 /// `text` on one line in the room left, ended with an ellipsis when it is cut.
 pub fn say_cut<Msg>(mut v: ui.View<Msg>, key: str, text: str, ink: Ink) {
-    let st = v.style(ink.style())
+    let st = v.style(ink.style(text))
     v.text_box(key, text, .Fill, fixed(ink.size * 1.4), st)
 }
 
@@ -55,7 +63,11 @@ pub fn hairline<Msg>(mut v: ui.View<Msg>, key: str, p: nl.palette.Palette) {
 
 /// A symbol in a square `box` points wide.
 pub fn symbol<Msg>(mut v: ui.View<Msg>, key: str, name: str, box: f32, size: f32, weight: u8, color: ui.Color) {
-    v.system_symbol(key, name, box, size, weight, .Color { color })
+    if nl.platform.mac() {
+        v.system_symbol(key, name, box, size, weight, .Color { color })
+    } else {
+        nl.glyphs.draw(mut v, key, name, box, size, weight, color)
+    }
 }
 
 /// A row's picture when it has no icon of its own: a symbol on a quiet tile.
@@ -66,9 +78,17 @@ pub fn tile<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, name: str) {
     }
 }
 
-/// An app's or a file's own icon.
-pub fn file_icon<Msg>(mut v: ui.View<Msg>, path: str) {
-    v.icon("icon", path, ui.Size { w: BOX, h: BOX }, ui.IconSpec { kind: .File, tint: .Native {} })
+/// An app's or a file's own icon, which ui draws on a Mac; a PC's is
+/// `picture` once there is one, `symbol` until then.
+pub fn file_icon<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, path: str, picture: ui.ImageId, symbol: str) {
+    let size = ui.Size { w: nl.pictures.ICON, h: nl.pictures.ICON }
+    if nl.platform.mac() {
+        v.icon("icon", path, size, ui.IconSpec { kind: .File, tint: .Native {} })
+    } else if picture.raw != 0 {
+        v.image("icon", size, picture)
+    } else {
+        tile(mut v, p, symbol)
+    }
 }
 
 /// A key's cap: "↩", "⌘K".

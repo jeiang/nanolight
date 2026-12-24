@@ -43,6 +43,14 @@ pub fn words(s: str) -> view str {
 }
 
 /// Whether `s` holds the byte `c`.
+/// Whether some of it is Chinese, Japanese or Korean.
+pub fn has_cjk(s: str) -> bool {
+    for n in s.chars() {
+        if n >= 0x2e80 && (n <= 0x9fff || (n >= 0xac00 && n <= 0xd7a3) || (n >= 0xf900 && n <= 0xfaff) || (n >= 0xff00 && n <= 0xffef) || (n >= 0x20000 && n <= 0x3ffff)) { return true }
+    }
+    false
+}
+
 pub fn has_byte(s: str, c: u8) -> bool {
     for i in 0..s.len() {
         if s.byte(i) == c { return true }

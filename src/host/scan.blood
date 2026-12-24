@@ -107,6 +107,102 @@ priv fn bundle(path: str) -> nl.launchers.App {
     }
 }
 
+// ----- Linux's apps -----
+
+/// The desktop entries in the data folders' `applications` (and Flatpak's and
+/// Snap's), and in `extra`, as the desktop's own menu shows them.
+pub fn linux_apps(extra: Vec<str>) -> Vec<nl.launchers.App> needs { std.sys.Env, std.sys.Fs, std.Log } {
+    let out: Vec<nl.launchers.App> = []
+    for dir in nl.dirs.data_dirs() { entries(std.path.join(dir, "applications"), 1, mut out) }
+    entries("/var/lib/snapd/desktop/applications", 0, mut out)
+    for dir in extra { entries(dir, 1, mut out) }
+    out
+}
+
+priv fn entries(root: str, depth: u64, mut out: Vec<nl.launchers.App>) needs { std.sys.Fs, std.Log } {
+    walk(root, depth) { path, e =>
+        if !e.name.ends_with(".desktop") { return .Descend }
+        if entry(path) is .Some(d) && d.shown() {
+            out.push(nl.launchers.App { name: d.name, path: path.clone(), folder: "Application" })
+        }
+        .Next
+    }
+}
+
+/// The desktop entry at `path`; none when it can't be read.
+pub fn entry(path: str) -> Option<nl.desktop_entry.Entry> needs { std.sys.Fs, std.Log } {
+    try { .Some(nl.desktop_entry.parse(std.text.from_utf8_lossy(read_head(path, 64 * 1024)?.view_of()))) } catch {
+        e => {
+            std.Log.warn("$path could not be read: ${e.kind.message()}")
+            .None
+        }
+    }
+}
+
+const ICON_THEMES: [str; 4] = ["hicolor", "Adwaita", "breeze", "Papirus"]
+/// The nearest above the size drawn first.
+const ICON_SIZES: [str; 8] = ["64x64", "48x48", "96x96", "128x128", "256x256", "scalable", "512x512", "32x32"]
+
+/// The picture an entry's Icon names: a path, or a name in the icon themes of
+/// the `data` folders.
+pub fn linux_icon(name: str, data: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    if name.starts_with("/") { return if (try nl.dirs.stat(name)).ok() is .Some(_) { .Some(name.clone()) } else { .None } }
+    for theme in ICON_THEMES {
+        for size in ICON_SIZES {
+            for dir in data {
+                for ext in ["png", "svg"] {
+                    let path = "$dir/icons/$theme/$size/apps/$name.$ext"
+                    if (try nl.dirs.stat(path)).ok() is .Some(_) { return .Some(path) }
+                }
+            }
+        }
+    }
+    for ext in ["png", "svg", "xpm"] {
+        let path = "/usr/share/pixmaps/$name.$ext"
+        if (try nl.dirs.stat(path)).ok() is .Some(_) { return .Some(path) }
+    }
+    .None
+}
+
+// ----- Windows' apps -----
+
+/// The Start menu's shortcuts, the machine's and the user's, and what the
+/// system shows without one.
+pub fn windows_apps(extra: Vec<str>) -> Vec<nl.launchers.App> needs { std.sys.Env, std.sys.Fs, std.Log } {
+    let out: Vec<nl.launchers.App> = []
+    for name in ["ProgramData", "APPDATA"] {
+        if std.sys.Env.var(name) is .Some(base) { shortcuts("$base\\Microsoft\\Windows\\Start Menu\\Programs", 2, mut out) }
+    }
+    let windows = std.sys.Env.var("WINDIR") ?? "C:\\Windows"
+    let own: [(str, str); 4] = [
+        ("Settings", "ms-settings:"), ("File Explorer", "$windows\\explorer.exe"),
+        ("Microsoft Store", "ms-windows-store:"), ("Calculator", "calculator:"),
+    ]
+    for (name, path) in own { out.push(nl.launchers.App { name: name.clone(), path: path.clone(), folder: "Windows" }) }
+    for dir in extra { shortcuts(dir, 1, mut out) }
+    out
+}
+
+priv fn shortcuts(root: str, depth: u64, mut out: Vec<nl.launchers.App>) needs { std.sys.Fs, std.Log } {
+    walk(root, depth) { path, e =>
+        let lower = std.text.ascii_lower_str(e.name)
+        if !lower.ends_with(".lnk") && !lower.ends_with(".url") { return .Descend }
+        let name = e.name[..e.name.len() - ".lnk".len()].clone()
+        if !passed_over(name) {
+            let parent = nl.paths.basename(nl.paths.dirname(path)).to_owned()
+            out.push(nl.launchers.App { name, path: path.clone(), folder: if parent == "Programs" { "Start" } else { parent } })
+        }
+        .Next
+    }
+}
+
+/// Shortcuts nobody opens from a launcher.
+priv fn passed_over(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    ["uninstall", "readme", "release notes", "website", "documentation"].any({ w => lower.contains(w) })
+}
+
 // ----- a typed path -----
 
 /// How many of a folder's entries are looked at to complete a path in it.
@@ -182,6 +278,24 @@ test "apps are found a folder down, by name, and nothing hidden" {
         assert found == ["Safari", "Tool", "Finder", "Mine"]
         assert mac_apps("", ["/Users/me/Applications"]).any({ a => a.name == "Mine" && a.folder == "Applications" })
     }
+}
+
+test "Linux lists what the desktop's menu would, and finds an entry's picture" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_DATA_DIRS", "/usr/share")])?), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/usr/share/applications/kde")?
+        std.sys.Fs.make_dir_all("/usr/share/icons/hicolor/scalable/apps")?
+        let app = "[Desktop Entry]\nType=Application\nName=Web\nExec=web %U\nIcon=web\n"
+        std.sys.Fs.write("/usr/share/applications/web.desktop", std.bytes.of_str(app))?
+        std.sys.Fs.write("/usr/share/applications/kde/hidden.desktop", std.bytes.of_str("${app}NoDisplay=true\n"))?
+        std.sys.Fs.write("/usr/share/icons/hicolor/scalable/apps/web.svg", [])?
+        assert [a.name.clone() for a in linux_apps([])] == ["Web"]
+        assert linux_icon("web", ["/usr/share"]) == .Some("/usr/share/icons/hicolor/scalable/apps/web.svg")
+        assert linux_icon("other", ["/usr/share"]) is .None
+    }
+}
+
+test "uninstallers and readmes are no apps" {
+    assert passed_over("Uninstall Foo") && passed_over("Foo ReadMe") && !passed_over("Visual Studio Code")
 }
 
 test "script commands are the files whose header says so" {

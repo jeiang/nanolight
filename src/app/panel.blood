@@ -147,7 +147,12 @@ pub struct Panel {
     now: i64 = 0
     dark: bool = true
     theme: nl.palette.Theme = .System
+    /// Linux's: the colors of theme.json, or dark as the desktop is.
+    look: Option<nl.look.Look> = .None
     mark: nl.pictures.Mark = nl.pictures.Mark {}
+    /// A PC's icons by path, as the window holds them; `NONE` while one is
+    /// looked for, and for good when there is none.
+    icons: Map<str, ui.ImageId> = Map.new()
     asks: Vec<Ask> = []
 
     // What rows are listed from.
@@ -207,6 +212,25 @@ pub fn Panel.links(p: Panel) -> Vec<nl.web.Quicklink> {
 }
 
 pub fn Panel.selected(p: Panel) -> Option<view nl.results.Row> { p.res.rows.get_view(p.sel) }
+
+pub fn Panel.colors(p: Panel) -> nl.palette.Palette {
+    if p.theme == .System && p.look is .Some(l) && l.palette is .Some(own) { return own.clone() }
+    nl.palette.of(p.dark, p.theme)
+}
+
+/// The apps and files listed whose icons a PC looks for: ui draws a Mac's.
+pub fn Panel.pictured(p: Panel) -> Vec<str> {
+    if nl.platform.mac() || p.screen != .Rows { return [] }
+    let out: Vec<str> = []
+    for r in p.res.rows {
+        match r.kind {
+            .App => out.push(p.index.apps[r.item].path.clone())
+            .File => out.push(p.found.entries[r.item].path.clone())
+            _ => {}
+        }
+    }
+    out
+}
 
 /// How tall the panel is.
 pub fn Panel.height(p: Panel) -> f32 {

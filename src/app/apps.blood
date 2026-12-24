@@ -11,9 +11,16 @@ pub fn starters() -> Vec<str> {
 }
 
 /// Every app found, those in the folders `extra` too.
-pub fn all(home: str, extra: Vec<str>) -> Vec<nl.launchers.App> needs { nl.native.Os, std.sys.Fs, std.Log } {
-    let out = nl.scan.mac_apps(home, extra)
-    // As the Finder names them, in this Mac's language.
+pub fn all(home: str, extra: Vec<str>) -> Vec<nl.launchers.App> needs { nl.native.Os, std.sys.Env, std.sys.Fs, std.Log } {
+    match std.os.target() {
+        .MacOs => named(nl.scan.mac_apps(home, extra))
+        .Windows => nl.scan.windows_apps(extra)
+        _ => nl.scan.linux_apps(extra)
+    }
+}
+
+/// A Mac's as the Finder names them, in its language.
+priv fn named(move out: Vec<nl.launchers.App>) -> Vec<nl.launchers.App> needs { nl.native.Os } {
     let names = nl.native.app_names([a.path.clone() for a in out])
     if names.len() == out.len() {
         for i in 0..out.len() {
@@ -25,4 +32,35 @@ pub fn all(home: str, extra: Vec<str>) -> Vec<nl.launchers.App> needs { nl.nativ
     out
 }
 
-pub fn open(path: str) needs { nl.native.Os } { nl.native.open_path(path) }
+/// Opens an app without waiting for it, else a file or a folder.
+pub fn open(path: str) needs { nl.native.Os, std.sys.Fs, std.sys.Process, std.Log } {
+    if nl.platform.mac() || nl.platform.windows() { return nl.native.open_path(path) }
+    if !path.ends_with(".desktop") { return open_url(path) }
+    if start("gio", ["launch", path.clone()]) { return }
+    let .Some(e) = nl.scan.entry(path) else { return }
+    let argv = nl.desktop_entry.argv(e.exec)
+    if argv.is_empty() || !start(argv[0], argv[1..].to_vec()) { std.Log.warn("$path could not be opened") }
+}
+
+pub fn open_url(url: str) needs { nl.native.Os, std.sys.Process, std.Log } {
+    if nl.platform.mac() || nl.platform.windows() { return nl.native.open_url(url) }
+    if !start("xdg-open", [url.clone()]) { std.Log.warn("xdg-open is not installed: $url could not be opened") }
+}
+
+/// Starts a program and leaves it to run; false when it could not be started.
+pub fn start(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }
+    try {
+        match move std.sys.spawn_io(cmd, how)?.detach() {
+            .Ok(_) => true
+            .Err(kept) => {
+                let std.sys.IoDetachError { child, .. } = move kept
+                child.abort()
+                false
+            }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}

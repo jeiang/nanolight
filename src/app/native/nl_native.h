@@ -28,6 +28,7 @@ enum {
     NL_TOGGLE = 6,   // a second copy asked to show or hide the panel
     NL_QUIT = 7,     // a newer copy, or the system, asked this one to quit
     NL_COPIED = 8,   // the clipboard changed
+    NL_LOST_KEYS = 9, // another window has the keys, where ui may not hear of it
 };
 // The ui window woken by each event, and by `nl_ring`, from any thread.
 void nl_wake(uint64_t host);
@@ -54,8 +55,19 @@ void nl_prepare(void);
 // The main screen: x, y, width, height in points, y up.
 void nl_screen(float *into, size_t n);
 uint32_t nl_dark(void);
-void nl_unseen(void);
-void nl_fade_in(void);
+// How large to draw, in thousandths, where ui doesn't know the screen's own
+// scale: X11's.
+uint32_t nl_scale(void);
+// Just before the window is shown, and once it is: a Mac's fades in, and
+// Linux's is given the keys.
+void nl_showing(void);
+void nl_shown(void);
+// Just before ui opens the window, with the font family Linux's is to draw
+// with, or none.
+void nl_opening(const uint8_t *font, size_t font_len);
+// The file of a font with Chinese, Japanese and Korean, where ui has none to
+// fall back to: Linux's.
+uint64_t nl_cjk_font(void);
 // A search's page between `top` and `bottom` points from the panel's edges:
 // loading, unseen, until it is shown.
 void nl_page_load(const uint8_t *url, size_t url_len, float top, float bottom);
@@ -63,8 +75,9 @@ void nl_page_show(void);
 void nl_page_hide(void);
 
 // ----- its key -----
-// Carbon's key code and modifiers on a Mac, the system's own elsewhere. 0 when
-// it could not be registered.
+// Carbon's key code and modifiers on a Mac; on a PC it is Space with these,
+// whatever `code` says. 0 when it could not be registered.
+enum { NL_SHIFT = 1, NL_CTRL = 2, NL_ALT = 4 };
 uint32_t nl_hotkey(uint32_t code, uint32_t mods);
 void nl_hotkey_off(void);
 // Whether another program holds it already.
@@ -94,17 +107,23 @@ void nl_open_path(const uint8_t *path, size_t path_len);
 // For each path of the lines, "name\treading": as the Finder shows it, and its
 // Mandarin reading in ASCII, or nothing.
 uint64_t nl_app_names(const uint8_t *paths, size_t paths_len);
+// The icon at `path`, or of the app there, `px` pixels square: its size, and
+// RGBA. A Mac's ui draws them itself.
+uint64_t nl_picture(const uint8_t *path, size_t path_len, uint32_t px);
 // The running apps' bundle ids, one a line.
 uint64_t nl_running(void);
 void nl_quit_app(const uint8_t *bundle, size_t bundle_len);
 
 // ----- the clipboard -----
 enum { NL_NOTHING = 0, NL_TEXT = 1, NL_FILES = 2, NL_IMAGE = 3, NL_TOO_LARGE = 4 };
-// Starts and stops telling of copies (NL_COPIED); 0 when it can't.
+// Starts and stops telling of copies (NL_COPIED).
+enum { NL_NOT_WATCHING = 0, NL_WATCHING = 1, NL_NO_DATA_CONTROL = 2 };
 uint32_t nl_clip_watch(uint32_t on);
 // The app the copy came from, and whether it is concealed.
 uint64_t nl_clip_source(void);
-// Its kind, and the text, the files' paths one a line, or the image as PNG.
+// Its kind, and the text, the files' paths one a line (on Linux the
+// text/uri-list that names them), or the image as PNG. 0 when it is still to
+// be read: NL_COPIED then comes again.
 uint64_t nl_clip_read(uint64_t max_text, uint64_t max_files, uint64_t max_image);
 uint32_t nl_clip_write(uint32_t kind, const uint8_t *bytes, size_t len);
 // The app in front, unless it is this one: where a paste goes.

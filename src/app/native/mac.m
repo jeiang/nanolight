@@ -109,11 +109,15 @@ uint32_t nl_dark(void) {
     }
 }
 
-void nl_unseen(void) { panel().alphaValue = 0; }
+void nl_showing(void) { panel().alphaValue = 0; }
+
+uint32_t nl_scale(void) { return 1000; }
+void nl_opening(const uint8_t *font, size_t font_len) {}
+uint64_t nl_cjk_font(void) { return 0; }
 
 static const NSTimeInterval fade_s = 0.12;
 
-void nl_fade_in(void) {
+void nl_shown(void) {
     @autoreleasepool {
         NSWindow *w = panel();
         [NSAnimationContext beginGrouping];
@@ -462,6 +466,8 @@ uint64_t nl_app_names(const uint8_t *paths, size_t paths_len) {
         return blob_of(0, out);
     }
 }
+
+uint64_t nl_picture(const uint8_t *path, size_t path_len, uint32_t px) { return 0; }
 
 uint64_t nl_running(void) {
     @autoreleasepool {

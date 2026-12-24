@@ -1,0 +1,138 @@
+/// The symbols where there are no SF Symbols: strokes with round ends on a
+/// grid of 24, by the Mac's names.
+namespace nl.glyphs
+
+/// Draws `name` in the middle of a square `box` points wide, as large as the
+/// Mac draws it at `size` points.
+pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, name: str, box: f32, size: f32, weight: u8, color: ui.Color) {
+    let unit = size * 1.25 / GRID
+    let pen = Pen {
+        at: (box - unit * GRID) / 2.0
+        unit
+        st: ui.canvas.StrokeStyle { width: unit * (1.5 + 0.25 * weight.to_f32()), ink: color, caps: ui.CAP_ROUND }
+    }
+    v.canvas_static(key, ui.Size { w: box, h: box }) { mut c => strokes(pen, name, mut c) }
+}
+
+const GRID: f32 = 24.0
+
+struct Pen { at: f32, unit: f32, st: ui.canvas.StrokeStyle }
+
+priv fn radians(degrees: f32) -> f32 { degrees * std.f32.PI / 180.0 }
+
+priv fn Pen.pt(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(p.at + x * p.unit, p.at + y * p.unit) }
+
+/// Through the points x, y, x, y…
+priv fn Pen.line(p: Pen, xy: [f32], mut c: ui.canvas.Ctx) {
+    let i: u64 = 3
+    while i < xy.len() {
+        c.line(p.pt(xy[i - 3], xy[i - 2]), p.pt(xy[i - 1], xy[i]), p.st)
+        i += 2
+    }
+}
+
+/// Clockwise from `from` to `to`, in degrees from the right.
+priv fn Pen.arc(p: Pen, x: f32, y: f32, r: f32, from: f32, to: f32, mut c: ui.canvas.Ctx) {
+    c.arc(p.pt(x, y), r * p.unit, radians(from), radians(to), p.st)
+}
+
+priv fn Pen.circle(p: Pen, x: f32, y: f32, r: f32, mut c: ui.canvas.Ctx) { p.arc(x, y, r, 0.0, 360.0, mut c) }
+
+priv fn Pen.dot(p: Pen, x: f32, y: f32, mut c: ui.canvas.Ctx) {
+    c.line(p.pt(x, y), p.pt(x, y + 0.01), ui.canvas.StrokeStyle { width: p.st.width * 1.4, ..p.st })
+}
+
+/// A box with round corners.
+priv fn Pen.box(p: Pen, x: f32, y: f32, w: f32, h: f32, r: f32, mut c: ui.canvas.Ctx) {
+    p.line([x + r, y, x + w - r, y], mut c)
+    p.line([x + w, y + r, x + w, y + h - r], mut c)
+    p.line([x + w - r, y + h, x + r, y + h], mut c)
+    p.line([x, y + h - r, x, y + r], mut c)
+    p.arc(x + r, y + r, r, 180.0, 270.0, mut c)
+    p.arc(x + w - r, y + r, r, 270.0, 360.0, mut c)
+    p.arc(x + w - r, y + h - r, r, 0.0, 90.0, mut c)
+    p.arc(x + r, y + h - r, r, 90.0, 180.0, mut c)
+}
+
+priv fn page(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line([14.0, 3.0, 6.0, 3.0, 6.0, 21.0, 19.0, 21.0, 19.0, 8.0, 14.0, 3.0, 14.0, 8.0, 19.0, 8.0], mut c)
+}
+
+priv fn strokes(p: Pen, name: str, mut c: ui.canvas.Ctx) {
+    match name {
+        "magnifyingglass" => {
+            p.circle(10.5, 10.5, 6.5, mut c)
+            p.line([15.3, 15.3, 20.0, 20.0], mut c)
+        }
+        "chevron.left" => p.line([15.0, 6.0, 9.0, 12.0, 15.0, 18.0], mut c)
+        "arrow.right" => {
+            p.line([5.0, 12.0, 19.0, 12.0], mut c)
+            p.line([13.0, 6.0, 19.0, 12.0, 13.0, 18.0], mut c)
+        }
+        "checkmark" => p.line([5.0, 12.5, 10.0, 17.5, 19.0, 7.0], mut c)
+        "circle" => p.circle(12.0, 12.0, 9.0, mut c)
+        "checkmark.circle.fill" => {
+            p.circle(12.0, 12.0, 9.0, mut c)
+            p.line([8.0, 12.4, 10.8, 15.2, 16.0, 9.2], mut c)
+        }
+        "exclamationmark.triangle.fill" => {
+            p.line([12.0, 4.0, 21.0, 19.5, 3.0, 19.5, 12.0, 4.0], mut c)
+            p.line([12.0, 10.0, 12.0, 13.6], mut c)
+            p.dot(12.0, 16.5, mut c)
+        }
+        "gearshape" => {
+            p.circle(12.0, 12.0, 6.4, mut c)
+            p.circle(12.0, 12.0, 2.4, mut c)
+            for i in 0..8 {
+                let (y, x) = std.f32.sin_cos(radians(i.to_f32() * 45.0))
+                p.line([12.0 + x * 6.6, 12.0 + y * 6.6, 12.0 + x * 8.8, 12.0 + y * 8.8], mut c)
+            }
+        }
+        "folder" => p.line([3.5, 5.5, 9.0, 5.5, 11.0, 8.0, 20.5, 8.0, 20.5, 19.0, 3.5, 19.0, 3.5, 5.5], mut c)
+        "doc" => page(p, mut c)
+        "doc.text" => {
+            page(p, mut c)
+            p.line([9.5, 12.5, 15.5, 12.5], mut c)
+            p.line([9.5, 16.5, 15.5, 16.5], mut c)
+        }
+        "doc.on.doc" => {
+            p.box(8.5, 8.5, 12.0, 12.0, 2.0, mut c)
+            p.line([4.5, 15.5, 4.5, 4.5, 15.5, 4.5], mut c)
+        }
+        "photo" => {
+            p.box(3.0, 4.5, 18.0, 15.0, 2.5, mut c)
+            p.circle(8.5, 9.5, 1.6, mut c)
+            p.line([3.5, 17.0, 9.0, 12.8, 13.0, 16.2, 16.0, 13.6, 20.5, 17.2], mut c)
+        }
+        "globe" => {
+            p.circle(12.0, 12.0, 9.0, mut c)
+            p.line([3.0, 12.0, 21.0, 12.0], mut c)
+            p.line([12.0, 3.0, 14.9, 6.6, 16.0, 12.0, 14.9, 17.4, 12.0, 21.0, 9.1, 17.4, 8.0, 12.0, 9.1, 6.6, 12.0, 3.0], mut c)
+        }
+        "terminal" => {
+            p.box(3.0, 4.5, 18.0, 15.0, 2.5, mut c)
+            p.line([7.0, 9.0, 10.0, 12.0, 7.0, 15.0], mut c)
+            p.line([12.5, 15.0, 16.5, 15.0], mut c)
+        }
+        "plus" => {
+            p.line([12.0, 5.0, 12.0, 19.0], mut c)
+            p.line([5.0, 12.0, 19.0, 12.0], mut c)
+        }
+        "plus.forwardslash.minus" => {
+            p.line([4.0, 7.5, 10.0, 7.5], mut c)
+            p.line([7.0, 4.5, 7.0, 10.5], mut c)
+            p.line([17.5, 5.0, 6.5, 19.0], mut c)
+            p.line([14.0, 17.5, 20.0, 17.5], mut c)
+        }
+        "sparkles" => {
+            p.line([10.0, 5.0, 11.8, 11.2, 18.0, 13.0, 11.8, 14.8, 10.0, 21.0, 8.2, 14.8, 2.0, 13.0, 8.2, 11.2, 10.0, 5.0], mut c)
+            p.line([18.5, 3.0, 18.5, 8.0], mut c)
+            p.line([16.0, 5.5, 21.0, 5.5], mut c)
+        }
+        "app.badge" => {
+            p.line([14.0, 4.5, 6.5, 4.5, 4.5, 6.5, 4.5, 17.5, 6.5, 19.5, 17.5, 19.5, 19.5, 17.5, 19.5, 10.0], mut c)
+            p.circle(18.8, 5.2, 1.6, mut c)
+        }
+        _ => p.box(4.0, 4.0, 16.0, 16.0, 3.5, mut c)
+    }
+}

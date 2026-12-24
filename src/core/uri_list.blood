@@ -1,0 +1,51 @@
+/// Copied files as Linux's apps offer them: a text/uri-list.
+namespace nl.uri_list
+
+/// Its files here as paths, one a line; "" when it names none. Comments,
+/// other schemes and files on another host are passed over, and a name with a
+/// line break, which can't be told from the next path.
+pub fn paths(list: str) -> str {
+    let out: Vec<str> = []
+    for line in list.split("\n") {
+        let l = nl.text.trim_end(line, "\r").to_owned()
+        if !nl.text.starts_with_fold(l, "file://") { continue }
+        let rest = l["file://".len()..].clone()
+        if nl.text.starts_with_fold(rest, "localhost/") { rest = rest["localhost".len()..].clone() }
+        if !rest.starts_with("/") { continue }
+        let path = decoded(rest)
+        if !path.contains("\n") && !path.contains("\r") { out.push(path) }
+    }
+    std.text.join(out, "\n")
+}
+
+const PERCENT: u8 = '%'
+
+/// %20 and the like as the bytes they stand for; a stray percent sign stays.
+priv fn decoded(s: str) -> str {
+    let from = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < from.len() {
+        if from[i] == PERCENT && i + 2 < from.len() && digit(from[i + 1]) is .Some(high) && digit(from[i + 2]) is .Some(low) {
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(from[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    let lower = c | 32
+    if lower >= 97 && lower <= 102 { .Some(lower - 87) } else { .None }
+}
+
+test "a uri list becomes paths, decoded, without what is not a file here" {
+    let list = "# comment\r\nfile:///home/a%20b/c.txt\r\nhttps://example.com/x\r\nfile://localhost/tmp/d\r\nfile://host/remote\r\nfile:///tmp/a%0Ab\r\nfile:///tmp/%e2%82%ac\r\n"
+    assert paths(list) == "/home/a b/c.txt\n/tmp/d\n/tmp/€"
+    assert paths("https://example.com\r\n") == "" && paths("") == ""
+    assert paths("file:///a%zz\nfile:///b%2") == "/a%zz\n/b%2"
+}

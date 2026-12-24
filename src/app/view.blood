@@ -29,9 +29,9 @@ const SLIDE: ui.motion.Token = ui.motion.Token {
 }
 
 pub fn draw(p: nl.panel.Panel, mut v: ui.View<nl.panel.Msg>) {
-    let c = nl.palette.of(p.dark, p.theme)
+    let c = p.colors()
     let st = v.style(ui.Style {
-        radius: nl.chrome.RADIUS,
+        radius: if p.look is .Some(l) { l.radius } else { nl.chrome.RADIUS },
         bg: .Some(c.fill),
         border: .Some(c.hair),
         border_w: 1.0,
@@ -102,7 +102,7 @@ priv fn number_keys(n: u64, mut v: ui.View<nl.panel.Msg>) {
 /// The panel's own field: the query, or what Clipboard History is searched
 /// for. `more` is what the text is the start of, drawn faintly after it.
 pub fn field(p: nl.panel.Panel, c: nl.palette.Palette, size: f32, hint: str, more: str, mut v: ui.View<nl.panel.Msg>) {
-    let font = ui.Font.sized(size, 0u8)
+    let font = ui.Font.sized(size, nl.chrome.face(p.query.value, 0u8))
     let empty = p.query.value.is_empty()
     let st = v.style(ui.Style {
         font,
@@ -236,15 +236,22 @@ priv fn row(p: nl.panel.Panel, i: u64, c: nl.palette.Palette, mut v: ui.View<nl.
 
 priv fn picture(p: nl.panel.Panel, r: nl.results.Row, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
     match r.kind {
-        .App => nl.chrome.file_icon(mut v, p.index.apps[r.item].path)
-        .File => nl.chrome.file_icon(mut v, p.found.entries[r.item].path)
-        .Pane => nl.chrome.file_icon(mut v, nl.settings_panes.APP)
+        .App => file_icon(p, p.index.apps[r.item].path, r.kind.symbol(), c, mut v)
+        .File => {
+            let e: view nl.files.Entry = p.found.entries[r.item]
+            file_icon(p, e.path, if e.folder { "folder" } else { r.kind.symbol() }, c, mut v)
+        }
+        .Pane => file_icon(p, nl.settings_panes.APP, r.kind.symbol(), c, mut v)
         .Script => {
-            let icon = if p.index.scripts[r.item].file is .None { "folder" } else { r.kind.symbol() }
+            let icon = if p.index.scripts[r.item].file is .None { "folder" } else { "terminal" }
             nl.chrome.tile(mut v, c, icon)
         }
         _ => nl.chrome.tile(mut v, c, r.kind.symbol())
     }
+}
+
+priv fn file_icon(p: nl.panel.Panel, path: str, symbol: str, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
+    nl.chrome.file_icon(mut v, c, path, p.icons.get(path) ?? nl.pictures.NONE, symbol)
 }
 
 /// Its name and what it is, after its picture.

@@ -355,7 +355,7 @@ priv fn detail(body: nl.raycast.Body, c: nl.palette.Palette, mut v: ui.View<nl.p
 
 /// A line that wraps where it doesn't fit.
 priv fn line(mut v: ui.View<nl.panel.Msg>, i: u64, text: str, ink: nl.chrome.Ink) {
-    let st = v.style(ink.style())
+    let st = v.style(ink.style(text))
     v.text_box("line$i", if text.is_empty() { " " } else { text }, .Fill, .Hug, st)
 }
 
@@ -392,7 +392,7 @@ priv fn text_box(f: nl.raycast.Field, value: ui.TextField, c: nl.palette.Palette
         bg: .Some(c.tile),
         border: .Some(c.rim),
         border_w: 1.0,
-        font: ui.Font.sized(14.0, 0u8),
+        font: ui.Font.sized(14.0, nl.chrome.face(value.value, 0u8)),
         color: .Some(ink),
         caret_ink: .Some(c.text),
     })

@@ -48,6 +48,22 @@ pub fn config_home() -> Option<str> needs { std.sys.Env } {
     if h.is_empty() { .None } else { .Some(std.path.join(h, ".config")) }
 }
 
+/// Where Linux's desktop keeps apps and icons, the user's first.
+pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if env("XDG_DATA_HOME") is .Some(d) {
+        out.push(d)
+    } else if !home().is_empty() {
+        out.push(std.path.join(home(), ".local/share"))
+    }
+    let shared = env("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    for d in shared.split(":") {
+        if !d.is_empty() { out.push(d.clone()) }
+    }
+    out.push("/var/lib/flatpak/exports/share")
+    out
+}
+
 /// Where a config may live, the first there is wins: `NANOLIGHT_CONFIG`, the
 /// data folder, the XDG config folder (home-manager's `xdg.configFile`), then
 /// `/etc/nanolight` (the NixOS and nix-darwin modules).

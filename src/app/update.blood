@@ -233,21 +233,7 @@ pub fn relaunch(copy: Copy) needs { std.sys.Process, std.Log } {
     } else {
         (copy.path.clone(), [])
     }
-    let cmd = std.sys.Command { program, args, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
-    let how = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
-    }
-    try {
-        match move std.sys.spawn_io(cmd, how)?.detach() {
-            .Ok(_) => {}
-            .Err(kept) => {
-                let std.sys.IoDetachError { child, .. } = move kept
-                child.abort()
-            }
-        }
-    } catch {
-        e => { std.Log.warn("the update could not be started: ${e.kind.message()}") }
-    }
+    if !nl.apps.start(program, args) { std.Log.warn("the update could not be started") }
 }
 
 test "codesign's team; an ad hoc signature has none" {

@@ -1,0 +1,33 @@
+/// Opening at login: a Mac's login items and Windows' Run key are the
+/// system's to ask; Linux's is an entry in the desktop's autostart folder.
+namespace nl.login
+
+pub fn on() -> bool needs { nl.native.Os, std.sys.Env, std.sys.Fs } {
+    if !linux() { return nl.native.Os.login(2) == 1 }
+    entry() is .Some(path) && (try std.sys.Fs.stat(path)).ok() is .Some(_)
+}
+
+/// Whether it opens at login once that is asked for.
+pub fn set(want: bool) -> bool needs { nl.native.Os, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    if !linux() { return nl.native.Os.login(if want { 1 } else { 0 }) == 1 }
+    let .Some(path) = entry() else { return false }
+    try {
+        if want {
+            let program = std.sys.Process.self_path()?
+            std.sys.Fs.make_dir_all(nl.paths.dirname(path).to_owned())?
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(text(program)).view_of())?
+        } else {
+            std.sys.Fs.remove(path)?
+        }
+    } catch { e => std.Log.warn("$path could not be changed: ${e.kind.message()}") }
+    on()
+}
+
+priv fn linux() -> bool { !nl.platform.mac() && !nl.platform.windows() }
+
+priv fn entry() -> Option<str> needs { std.sys.Env } { .Some(std.path.join(nl.dirs.config_home()?, "autostart/nanolight.desktop")) }
+
+priv fn text(program: str) -> str {
+    let name = nl.chrome.APP_NAME
+    "[Desktop Entry]\nType=Application\nName=$name\nComment=A launcher, on Alt Space\nExec=\"$program\"\nIcon=nanolight\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n"
+}

@@ -73,7 +73,11 @@ priv fn run() -> u8 needs { nl.kv.Store, nl.native.Os, ui.WindowHost, std.tasks.
     provide { nl.work.Work.Live } {
         scope {
             let lanes = fork { std.tasks.for_n_unordered(nl.work.LANES.len, nl.work.LANES.len, { i => nl.work.serve(nl.work.LANES[i]) }) }
-            live(nl.app.start(loaded))
+            let a = nl.app.start(loaded)
+            a.panel.look = nl.look.read()
+            let font = if a.panel.look is .Some(l) { l.font ?? "" } else { "" }
+            nl.native.Os.opening(std.bytes.of_str(font).view_of())
+            live(move a)
             lanes.cancel()
         }
     }
@@ -97,11 +101,15 @@ priv fn live(move a: nl.app.App) needs { nl.kv.Store, nl.native.Os, nl.work.Work
     ) {
         if !begun {
             begun = true
+            a.host = r.window_handle(ui.app.MAIN)
             nl.native.Os.prepare()
-            nl.native.Os.wake(r.window_handle(ui.app.MAIN))
+            nl.native.Os.wake(a.host)
             r.with_window(ui.app.MAIN, { mut w =>
-                let _ = w.set_glass(glass(a.panel.dark))
+                if nl.platform.mac() { let _ = w.set_glass(glass(a.panel.dark)) }
                 let _ = w.set_window_level(.PopUp)
+                let large = nl.native.Os.scale()
+                if large != 1000 && w.set_ui_scale(large.to_u64()) { a.scale = large.to_f32() / 1000.0 }
+                if nl.native.cjk_font() is .Some(file) { let _ = w.font(ui.FACE_USER, file, 0u8) }
                 a.panel.mark = nl.pictures.mark(mut w, nl.native.icon().view_of())
             })
             a.begin()
@@ -109,9 +117,13 @@ priv fn live(move a: nl.app.App) needs { nl.kv.Store, nl.native.Os, nl.work.Work
         }
         while nl.native.next_event() is .Some(e) { tell(mut r, mut a, .Event(e)) }
         while nl.work.Work.told() is .Some(d) { tell(mut r, mut a, .Done(d)) }
+        if !a.pictures.is_empty() {
+            r.with_window(ui.app.MAIN, { mut w => a.hang(mut w) })
+            r.invalidate(ui.app.MAIN)
+        }
         if a.fade && a.visible {
             a.fade = false
-            nl.native.Os.fade_in()
+            nl.native.Os.shown()
         }
         if a.uncover {
             a.uncover = false

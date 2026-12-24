@@ -1,0 +1,74 @@
+/// Linux's apps are desktop entries: the keys a row needs of one, and the
+/// arguments of the command it runs.
+namespace nl.desktop_entry
+
+pub struct Entry { name: str = "", exec: str = "", icon: str = "", app: bool = false, hidden: bool = false }
+
+/// The keys of the [Desktop Entry] group, but for the translated ones.
+pub fn parse(text: str) -> Entry {
+    let e = Entry {}
+    let here = false
+    for raw in text.split("\n") {
+        let line = std.text.trim(raw)
+        if line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            here = line == "[Desktop Entry]"
+            continue
+        }
+        if !here { continue }
+        let .Some(pair) = (try std.text.split_once(line, "=")).ok() else { continue }
+        let value = std.text.trim(pair.after)
+        match std.text.trim(pair.before) {
+            "Name" => e.name = value
+            "Exec" => e.exec = value
+            "Icon" => e.icon = value
+            "Type" => e.app = value == "Application"
+            "NoDisplay" | "Hidden" => { if value == "true" { e.hidden = true } }
+            _ => {}
+        }
+    }
+    e
+}
+
+/// An app its desktop's own menu would show.
+pub fn Entry.shown(e: Entry) -> bool { e.app && !e.hidden && !e.name.is_empty() && !e.exec.is_empty() }
+
+/// The arguments of an Exec line: quotes taken off, field codes (%f, %U…) left
+/// out, %% a percent sign.
+pub fn argv(exec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arg = ""
+    let quoted = false
+    let escaped = false
+    let code = false
+    for c in exec.chars() {
+        if escaped {
+            arg.push_char(c)
+            escaped = false
+        } else if code {
+            if c == '%' { arg.push_char(c) }
+            code = false
+        } else if c == '"' {
+            quoted = !quoted
+        } else if c == '\\' && quoted {
+            escaped = true
+        } else if c == '%' {
+            code = true
+        } else if c == ' ' && !quoted {
+            if !arg.is_empty() { out.push(arg) }
+            arg = ""
+        } else {
+            arg.push_char(c)
+        }
+    }
+    if !arg.is_empty() { out.push(arg) }
+    out
+}
+
+test "a desktop entry's keys, and the arguments of its command" {
+    let e = parse("[Desktop Entry]\nName=Files\nName[de]=Dateien\nExec=nautilus --new-window %U\nIcon=org.gnome.Nautilus\nType=Application\n[Desktop Action new]\nName=New\n")
+    assert e.name == "Files" && e.icon == "org.gnome.Nautilus" && e.shown()
+    assert !parse("[Desktop Entry]\nName=X\nExec=x\nType=Application\nNoDisplay=true\n").shown()
+    assert argv(e.exec) == ["nautilus", "--new-window"]
+    assert argv("\"/opt/My App/run\" --x=\"a b\" %f 100%%") == ["/opt/My App/run", "--x=a b", "100%"]
+}

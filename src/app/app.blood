@@ -8,6 +8,9 @@ const MENU_CLOSES_MS: u64 = 50
 /// Nanolight's own row: the panel hides as the row opens, and comes back
 /// after this.
 const REOPEN_MS: u64 = 60
+/// A PC's desktop can take the keys for an instant (a keyboard comes or goes):
+/// the panel hides once they have been away this long.
+const KEYS_GONE_MS: u64 = 150
 /// The welcome's both ticks show this long before its last step.
 const TRIED_MS: u64 = 700
 /// A launcher takes a moment to quit: then the welcome looks again.
@@ -23,7 +26,7 @@ const RESTART_IDLE_MS: u64 = 10 * 1000
 
 /// What is done after a while: only the last time asked for counts.
 @derive(Copy, Eq)
-pub enum Timer { Suggest, Files, Open, OpenSettings, Tried, Look, Uncopied, Push, Prune, Check, Restart }
+pub enum Timer { Suggest, Files, Open, OpenSettings, KeysGone, Tried, Look, Uncopied, Push, Prune, Check, Restart }
 
 priv fn Timer.name(t: Timer) -> str {
     match t {
@@ -31,6 +34,7 @@ priv fn Timer.name(t: Timer) -> str {
         .Files => "files"
         .Open => "open"
         .OpenSettings => "open-settings"
+        .KeysGone => "keys-gone"
         .Tried => "tried"
         .Look => "look"
         .Uncopied => "uncopied"
@@ -65,8 +69,14 @@ pub struct App {
     visible: bool = false
     /// It has had the keys since it was shown: losing them hides it.
     had_keys: bool = false
-    /// The main screen when it was shown, in points, y up.
+    /// ui's window, once it is there.
+    host: u64 = 0
+    /// How large the panel is drawn (nl_scale).
+    scale: f32 = 1.0
+    /// The main screen when it was shown, in points (nl.native.screen).
     screen: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Icons that came, for the window to hold.
+    pictures: Vec<(str, image.Image)> = []
     /// Done with the next frame: the window faded in, the page uncovered.
     fade: bool = false
     uncover: bool = false
@@ -109,7 +119,7 @@ pub fn start(loaded: nl.config.Loaded) -> App needs { nl.kv.Store, nl.native.Os,
     let clip = p.clips.store is .Some(_)
     for t in nl.toggles.ALL {
         if !t.present(clip) { continue }
-        let on = if t == .Login { nl.native.Os.login(2) == 1 } else { t.kept(if t == .Clipboard { cfg.clipboard.enabled } else { .None }) }
+        let on = if t == .Login { nl.login.on() } else { t.kept(if t == .Clipboard { cfg.clipboard.enabled } else { .None }) }
         p.switches.set(t, on)
     }
     p.about.version = nl.build.VERSION
@@ -174,10 +184,17 @@ pub fn App.begin(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui
 pub fn App.window(a: App) -> ui.app.WindowSpec {
     let h = a.panel.height()
     let s = a.screen
+    // A Mac counts up from the bottom, and a window by its lower edge. On a PC's
+    // small screen, no lower than leaves room for the panel at its tallest.
+    let y = if nl.platform.mac() {
+        s.y + s.h * 0.8 - h
+    } else {
+        s.y + std.num.max(std.num.min(s.h * 0.2, s.h - nl.chrome.MAX_HEIGHT * a.scale - 16.0), 0.0)
+    }
     ui.app.WindowSpec {
         kind: .FloatingPanel {
             size: ui.app.Size { w: nl.chrome.WIDTH, h }
-            origin: .Some(ui.app.Point { x: s.x + (s.w - nl.chrome.WIDTH) / 2.0, y: s.y + s.h * 0.8 - h })
+            origin: .Some(ui.app.Point { x: s.x + (s.w - nl.chrome.WIDTH * a.scale) / 2.0, y })
             visible: a.visible
         }
         theme: if a.panel.dark { .Dark } else { .Light }
@@ -190,13 +207,13 @@ priv fn App.show(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui
     nl.native.Os.note_front()
     // Freed a key in System Settings, quit a launcher: look again.
     if a.panel.screen == .Welcome { a.panel.welcome.holders = nl.native.holders() }
-    a.screen = nl.native.screen()
-    a.panel.dark = nl.native.Os.dark() == 1
+    a.screen = nl.native.screen(a.host)
+    a.panel.dark = if a.panel.look is .Some(l) { l.dark } else { nl.native.Os.dark() == 1 }
     a.panel.now = now()
     a.rescan()
     // At the root again: a script running in it ends.
     if a.panel.show() { a.stop_script() }
-    nl.native.Os.unseen()
+    nl.native.Os.showing()
     a.visible = true
     a.had_keys = false
     a.fade = true
@@ -260,7 +277,12 @@ pub fn App.on(mut a: App, move msg: Msg) needs { nl.kv.Store, nl.native.Os, nl.w
     match move msg {
         .Panel(m) => a.panel.on(move m)
         .Focused(on) => {
-            if on { a.had_keys = a.visible } else if a.had_keys { a.hide() }
+            a.stop(.KeysGone)
+            if on {
+                a.had_keys = a.visible
+            } else if a.had_keys {
+                if nl.platform.mac() { a.hide() } else { a.wait(.KeysGone, KEYS_GONE_MS) }
+            }
         }
         .Close => { a.quit = true }
         .Event(e) => a.event(e)
@@ -277,10 +299,11 @@ priv fn App.event(mut a: App, e: nl.native.Event) needs { nl.kv.Store, nl.native
     match e {
         .Hotkey | .Toggle => a.toggle()
         .Quit => { a.quit = true }
+        .LostKeys => a.hide()
         .Escape => a.panel.escape()
         .OpenOut(now) => {
             let shown = if a.panel.screen is .Page { url, .. } { url.clone() } else { "" }
-            nl.native.open_url(if now.is_empty() { shown } else { now })
+            nl.apps.open_url(if now.is_empty() { shown } else { now })
             a.hide()
         }
         .Recorded(r) => nl.settings_screen.recorded(mut a.panel, r)
@@ -314,6 +337,7 @@ priv fn App.due(mut a: App, t: Timer) needs { nl.kv.Store, nl.native.Os, nl.work
             a.show()
             a.panel.open(.Settings)
         }
+        .KeysGone => a.hide()
         .Tried => nl.welcome_screen.tried(mut a.panel)
         .Look => { a.panel.welcome.holders = nl.native.holders() }
         .Uncopied => { a.panel.copied = false }
@@ -369,6 +393,7 @@ priv fn App.done(mut a: App, d: nl.work.Done) needs { nl.kv.Store, nl.native.Os,
             }
             if lane == .Command && run == a.command_run { a.command_ended(how) }
         }
+        .Picture { path, icon } => a.pictures.push((path.clone(), icon.clone()))
     }
 }
 
@@ -381,17 +406,39 @@ priv fn tail(text: str, max: u64) -> str {
 
 // ----- what the panel asks -----
 
+/// How many icons the window holds before it starts over: it has room for 256.
+const ICONS_MAX: u64 = 200
+
+/// The icons looked for came: the window holds them.
+pub fn App.hang(mut a: App, mut w: ui.Window) needs { ui.WindowHost } {
+    if a.panel.icons.len() > ICONS_MAX {
+        for id in a.panel.icons.values() { let _ = w.release_image(id) }
+        a.panel.icons = Map.new()
+    }
+    for (path, icon) in a.pictures { a.panel.icons.insert(path.clone(), nl.pictures.upload(mut w, icon)) }
+    a.pictures = []
+}
+
+priv fn App.look_for_icons(mut a: App) needs { nl.work.Work, std.sys.Env } {
+    for path in a.panel.pictured() {
+        if a.panel.icons.contains(path) { continue }
+        a.panel.icons.insert(path.clone(), nl.pictures.NONE)
+        nl.work.Work.ask(.Pictures, .Picture { path: path.clone(), data: nl.dirs.data_dirs() })
+    }
+}
+
 pub fn App.perform(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
     // What is done may ask again: a cached table brings the rows again.
     while !a.panel.asks.is_empty() {
         for ask in a.panel.take_asks() { a.do_ask(ask) }
     }
+    a.look_for_icons()
 }
 
 priv fn App.do_ask(mut a: App, ask: nl.panel.Ask) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
     match ask {
         .Hide => a.hide()
-        .OpenUrl(url) => nl.native.open_url(url)
+        .OpenUrl(url) => nl.apps.open_url(url)
         .OpenPath(path) => {
             if nl.native.is_self(path) {
                 // Already open: the panel comes back, empty, rather than the
@@ -401,7 +448,7 @@ priv fn App.do_ask(mut a: App, ask: nl.panel.Ask) needs { nl.kv.Store, nl.native
             }
             nl.apps.open(path)
         }
-        .OpenScripts => { if scripts_folder() is .Some(dir) { nl.native.open_path(dir) } }
+        .OpenScripts => { if scripts_folder() is .Some(dir) { nl.apps.open(dir) } }
         .Page(url) => {
             a.uncover = url is .Some(_)
             if url is .Some(u) {
@@ -455,7 +502,7 @@ priv fn App.do_ask(mut a: App, ask: nl.panel.Ask) needs { nl.kv.Store, nl.native
         }
         .Switched { toggle, on } => {
             match toggle {
-                .Login => { a.panel.switches.login = nl.native.Os.login(if on { 1 } else { 0 }) == 1 }
+                .Login => { a.panel.switches.login = nl.login.set(on) }
                 .Clipboard => a.watch_clipboard()
                 _ => {}
             }
@@ -471,7 +518,7 @@ priv fn App.do_ask(mut a: App, ask: nl.panel.Ask) needs { nl.kv.Store, nl.native
         .LookAtKeys => { a.panel.welcome.holders = nl.native.holders() }
         .FreeKey(clash) => {
             if clash.system is .Some(_) {
-                nl.native.open_url(nl.settings_panes.KEYBOARD_URL)
+                nl.apps.open_url(nl.settings_panes.KEYBOARD_URL)
             } else {
                 for name in clash.launchers { nl.native.quit_launcher(name) }
             }
@@ -482,7 +529,9 @@ priv fn App.do_ask(mut a: App, ask: nl.panel.Ask) needs { nl.kv.Store, nl.native
 }
 
 priv fn App.take_key(a: App, c: nl.keys.Choice) needs { nl.native.Os, std.Log } {
-    if !nl.native.use_key(c) { std.Log.warn("${c.text()} can't be registered; open it from the menu bar") }
+    if nl.native.use_key(c) { return }
+    let instead = if nl.platform.tray() { "open it from the menu bar" } else { "`nanolight --toggle` opens it" }
+    std.Log.warn("${c.text()} can't be registered; $instead")
 }
 
 /// One lookup at a time, and only of what is still typed.

@@ -19,5 +19,14 @@ Package {
             c_flags: ["-fobjc-arc"]
             frameworks: ["Carbon", "Cocoa", "ServiceManagement", "WebKit"]
         }
+        linux: Link {
+            c_sources: ["native/linux.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23"]
+            // ui's too: tools/linux-cc says why.
+            libs: [
+                "wayland-client", "xkbcommon", "xcb", "xcb-randr", "wgpu_native", "harfbuzz", "fontconfig", "freetype", "dbus-1",
+            ]
+        }
     }
 }

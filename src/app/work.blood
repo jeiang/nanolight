@@ -4,9 +4,9 @@
 namespace nl.work
 
 @derive(Copy, Eq)
-pub enum Lane { Suggest, Files, Web, Update, Script, Command }
+pub enum Lane { Suggest, Files, Web, Update, Script, Command, Pictures }
 
-pub const LANES: [Lane; 6] = [.Suggest, .Files, .Web, .Update, .Script, .Command]
+pub const LANES: [Lane; 7] = [.Suggest, .Files, .Web, .Update, .Script, .Command, .Pictures]
 
 pub enum Job {
     /// Google's completions of the words.
@@ -19,6 +19,9 @@ pub enum Job {
     /// A program, its output told as it comes. `run` names this run of the
     /// lane: a later one ends it.
     Run { program: nl.script_screen.Program, run: u64, stdout: bool }
+    /// A PC's icon for the app or the file at a path; Linux's icon themes are in
+    /// the `data` folders.
+    Picture { path: str, data: Vec<str> }
 }
 
 pub enum Done {
@@ -31,6 +34,7 @@ pub enum Done {
     Printed { lane: Lane, run: u64, text: str }
     /// None: it could not be started.
     Ended { lane: Lane, run: u64, how: Option<std.sys.Exit> }
+    Picture { path: str, icon: image.Image }
 }
 
 pub shareable service Work {
@@ -71,6 +75,8 @@ pub layer Work.Live: Work needs { nl.native.Os } {
     defer end_jobs(move script)
     let command: std.sync.Channel<Job> = jobs()
     defer end_jobs(move command)
+    let pictures: std.sync.Channel<Job> = jobs()
+    defer end_jobs(move pictures)
     let results: std.sync.Channel<Done> = std.sync.Channel.unbounded<Done>()
     defer end_results(move results)
     let script_run: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
@@ -83,6 +89,7 @@ pub layer Work.Live: Work needs { nl.native.Os } {
             .Update => update.send(job.clone())
             .Script => script.send(job.clone())
             .Command => command.send(job.clone())
+            .Pictures => pictures.send(job.clone())
         }
     }
     fn next(lane: Lane) -> Option<Job> {
@@ -94,6 +101,7 @@ pub layer Work.Live: Work needs { nl.native.Os } {
                 .Update => update.recv()?
                 .Script => script.recv()?
                 .Command => command.recv()?
+                .Pictures => pictures.recv()?
             })
         } catch { std.sync.ChannelClosed { .. } => .None }
     }
@@ -152,6 +160,9 @@ priv fn serve_one(lane: Lane, job: Job) needs { Work, nl.native.Os, std.tasks.Ta
         .Run { program, run, stdout } => {
             let how = ran(lane, program, run, stdout)
             Work.tell(.Ended { lane, run, how })
+        }
+        .Picture { path, data } => {
+            if nl.pictures.icon(path, data) is .Some(icon) { Work.tell(.Picture { path: path.clone(), icon }) }
         }
     }
 }

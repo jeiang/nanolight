@@ -17,8 +17,12 @@ pub shareable extern service Os {
     fn prepare() = "nl_prepare";
     fn screen(mut into: [f32]) = "nl_screen";
     fn dark() -> u32 = "nl_dark";
-    fn unseen() = "nl_unseen";
-    fn fade_in() = "nl_fade_in";
+    fn scale() -> u32 = "nl_scale";
+    fn showing() = "nl_showing";
+    fn shown() = "nl_shown";
+    fn opening(font: [u8]) = "nl_opening";
+    fn cjk_font() -> u64 = "nl_cjk_font";
+    fn picture(path: [u8], px: u32) -> u64 = "nl_picture";
     fn page_load(url: [u8], top: f32, bottom: f32) = "nl_page_load";
     fn page_show() = "nl_page_show";
     fn page_hide() = "nl_page_hide";
@@ -83,6 +87,7 @@ pub enum Event {
     Toggle
     Quit
     Copied
+    LostKeys
 }
 
 /// What happened outside the panel, the oldest first; none once all is told.
@@ -99,7 +104,8 @@ pub fn next_event() -> Option<Event> needs { Os } {
         5 => .Some(.Hotkey)
         6 => .Some(.Toggle)
         7 => .Some(.Quit)
-        _ => .Some(.Copied)
+        8 => .Some(.Copied)
+        _ => .Some(.LostKeys)
     }
 }
 
@@ -128,11 +134,24 @@ pub fn fetch(r: nl.fetch.Request) -> nl.fetch.Reply needs { Os, std.tasks.Tasks 
     nl.fetch.Reply { status: b.code.to_u64(), body: b.text() }
 }
 
-/// The main screen in points, y up.
-pub fn screen() -> ui.Rect needs { Os } {
+/// The main screen in points, y up; a PC's is where the window `host` is, y down.
+pub fn screen(host: u64) -> ui.Rect needs { Os, ui.WindowHost } {
+    if !nl.platform.mac() {
+        let out: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+        let _ = ui.WindowHost.window_display(host, mut out)
+        return out[0].frame_rect()
+    }
     let v: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
     Os.screen(mut v)
     ui.Rect { x: v[0], y: v[1], w: v[2], h: v[3] }
+}
+
+pub fn cjk_font() -> Option<str> needs { Os } { if take(Os.cjk_font()) is .Some(b) { .Some(b.text()) } else { .None } }
+
+/// The picture at `path`, or the icon of the app there, `px` pixels square.
+pub fn picture(path: str, px: u32) -> Option<image.Image> needs { Os } {
+    let b = take(Os.picture(raw(path).view_of(), px))?
+    .Some(image.Image { w: px, h: px, pixels: b.bytes })
 }
 
 /// The names the Finder shows for `paths`, each with its Mandarin reading in
@@ -151,7 +170,7 @@ pub fn holders() -> nl.shortcut_clash.Holders needs { Os } {
     if !nl.platform.system_shortcuts() {
         let taken: Vec<u64> = []
         for i in 0..nl.keys.ALL.len {
-            if Os.hotkey_taken(nl.keys.ALL[i].code, nl.keys.ALL[i].mods) == 1 { taken.push(i) }
+            if Os.hotkey_taken(0, held(nl.keys.ALL[i])) == 1 { taken.push(i) }
         }
         return nl.shortcut_clash.Holders { taken }
     }
@@ -170,8 +189,15 @@ priv fn system_keys() -> Vec<nl.shortcut_clash.SystemKey> needs { Os } {
     nl.shortcut_clash.with_defaults(found)
 }
 
+/// A PC's modifiers, as the native side takes them.
+priv fn held(c: nl.keys.Choice) -> u32 {
+    let m = c.pc()
+    (if m.shift { 1u32 } else { 0 }) | (if m.ctrl { 2 } else { 0 }) | (if m.alt { 4 } else { 0 })
+}
+
 /// The key that opens the panel, from now on; false when it can't be had.
 pub fn use_key(c: nl.keys.Choice) -> bool needs { Os } {
+    if !nl.platform.mac() { return Os.hotkey(0, held(c)) == 1 }
     // WindowServer can keep a system shortcut on after a restart though the
     // table has it off, and then takes the key first.
     if nl.platform.system_shortcuts() {
@@ -213,7 +239,11 @@ pub fn copied(excluded: |str| -> bool) -> Option<nl.clipboard.Item> needs { Os, 
     let b = take(Os.clip_read(nl.clipboard.Kind.Text.cap(), nl.clipboard.Kind.File.cap(), nl.clipboard.Kind.Image.cap()))?
     match b.code {
         1 => .Some(nl.clipboard.Item { kind: .Text, text: b.text(), source })
-        2 => .Some(nl.clipboard.Item { kind: .File, text: b.text(), source })
+        2 => {
+            // Linux's apps offer addresses.
+            let text = if nl.platform.mac() || nl.platform.windows() { b.text() } else { nl.uri_list.paths(b.text()) }
+            if text.is_empty() { .None } else { .Some(nl.clipboard.Item { kind: .File, text, source }) }
+        }
         3 => {
             let (width, height) = nl.clipboard.png_size(b.bytes.view_of()) ?? (0, 0)
             .Some(nl.clipboard.Item { kind: .Image, png: b.bytes, width, height, source })

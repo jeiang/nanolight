@@ -1,22 +1,23 @@
-/// Pictures the window holds, uploaded once at the sizes they are drawn at:
-/// ui draws them without mipmaps.
+/// Pictures the window holds, uploaded at the sizes they are drawn at: ui
+/// draws them without mipmaps.
 namespace nl.pictures
+
+pub const NONE: ui.ImageId = ui.ImageId { raw: 0 }
 
 /// The app's own picture, in the footer and in the welcome; drawn as nothing
 /// until it is uploaded.
 @derive(Copy)
-pub struct Mark {
-    small: ui.ImageId = ui.ImageId { raw: 0 }
-    large: ui.ImageId = ui.ImageId { raw: 0 }
-}
+pub struct Mark { small: ui.ImageId = NONE, large: ui.ImageId = NONE }
 
 pub const SMALL: f32 = 16.0
 pub const LARGE: f32 = 56.0
+/// A row's icon.
+pub const ICON: f32 = 26.0
 
 pub fn mark(mut w: ui.Window, png: [u8]) -> Mark needs { ui.WindowHost, std.Log } {
     try {
         let whole = image.decode(png, image.Caps.default())?
-        Mark { small: upload(mut w, whole, SMALL)?, large: upload(mut w, whole, LARGE)? }
+        Mark { small: upload(mut w, fitted(whole, SMALL)?), large: upload(mut w, fitted(whole, LARGE)?) }
     } catch {
         e => {
             std.Log.warn("the app's icon could not be drawn: ${e}")
@@ -26,8 +27,29 @@ pub fn mark(mut w: ui.Window, png: [u8]) -> Mark needs { ui.WindowHost, std.Log 
 }
 
 /// `whole` for a square `points` wide, at two pixels a point.
-priv fn upload(mut w: ui.Window, whole: view image.Image, points: f32) -> ui.ImageId needs { ui.WindowHost } fails { image.Error } {
+pub fn fitted(whole: view image.Image, points: f32) -> image.Image fails { image.Error } {
     let px = (points * 2.0).to_u32()
-    let fitted = image.resize(whole, px, px)?
-    w.upload_image(fitted.pixels.view_of(), px.to_u64(), px.to_u64())
+    image.resize(whole, px, px)?
+}
+
+pub fn upload(mut w: ui.Window, i: image.Image) -> ui.ImageId needs { ui.WindowHost } {
+    w.upload_image(i.pixels.view_of(), i.w.to_u64(), i.h.to_u64())
+}
+
+/// A PC's icon for the app or the file at `path`: Linux's is the picture its
+/// desktop entry names, Windows' the shell's own.
+pub fn icon(path: str, data: Vec<str>) -> Option<image.Image> needs { nl.native.Os, std.sys.Fs, std.Log } {
+    let px = (ICON * 2.0).to_u32()
+    if nl.platform.windows() { return nl.native.picture(path, px) }
+    if !path.ends_with(".desktop") { return .None }
+    let file = nl.scan.linux_icon(nl.scan.entry(path)?.icon, data)?
+    if nl.native.picture(file, px) is .Some(i) { return .Some(i) }
+    // Without gdk-pixbuf, a PNG alone.
+    let bytes = (try std.sys.Fs.read_regular_bounded(file, 4 * 1024 * 1024)).ok()?
+    (try decoded(bytes.view_of())).ok()
+}
+
+priv fn decoded(bytes: [u8]) -> image.Image fails { image.Error } {
+    let whole = image.decode(bytes, image.Caps.default())?
+    fitted(whole, ICON)?
 }
