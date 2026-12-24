@@ -31,7 +31,7 @@ Package {
             c_flags: ["-std=c23"]
             // ui's too: tools/linux-cc says why.
             libs: [
-                "wayland-client", "xkbcommon", "xcb", "xcb-randr", "wgpu_native", "harfbuzz", "fontconfig", "freetype", "dbus-1",
+                "wayland-client", "xkbcommon", "xcb", "xcb-randr", "wgpu_native", "harfbuzz", "fontconfig", "freetype",
             ]
         }
     }

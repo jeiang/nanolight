@@ -1,4 +1,4 @@
-# Tests Nanolight and builds its app on every push and pull request.
+# Tests Nanolight and builds it on every push and pull request.
 # The Mac's job is the expensive one: a newer push to the same branch
 # cancels the run it superseded.
 name: CI
@@ -22,29 +22,51 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # Zig: build.zig.zon's minimum_zig_version.
-      - uses: mlugg/setup-zig@v2
-      - run: zig build lint
-      - run: zig build test
-      # The Nix build's UI (no updater, no login item); nix's job runs it on Linux.
-      - run: zig build test -Dnix=true
-      - run: zig build app
-      - run: zig build server
-      - run: zig build -Dtarget=x86_64-windows-gnu --prefix zig-out/windows
-      - run: zig build -Dtarget=x86_64-linux-gnu --prefix zig-out/linux
-      - run: zig build -Dtarget=aarch64-linux-gnu --prefix zig-out/linux-arm
-      - run: zig build app -Dnix=true --prefix zig-out/nix-app
-      - run: zig build -Dnix=true -Dtarget=x86_64-windows-gnu --prefix zig-out/nix-windows
+      - uses: ./.github/actions/blood
+      - run: blood lint src tools
+      - run: blood test
+      - run: blood build nl.server_main.main -o out/nanolight-server
+      - run: blood run nl.tools.main -- app
+      - run: out/Nanolight.app/Contents/MacOS/nanolight --headless-render out/panel.png --frames 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-macos
+          path: out/panel.png
 
-  # The tests on Linux, where they draw with nanoui's own text and renderer.
+  # Debian 12's C library is old enough for the systems a release promises.
   linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    container: debian:12
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-      - run: zig build test
-      - run: zig build server
+      - uses: ./.github/actions/blood
+      - run: blood test
+      - run: blood build nl.server_main.main -o out/nanolight-server
+      - run: blood run nl.tools.main -- package 0.0.0
+      - run: out/build/nanolight --version
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+      - run: blood test
+      - run: blood run nl.tools.main -- package 0.0.0
+      - run: out/build/nanolight.exe --version | grep -x 'nanolight 0.0.0'
+      - run: out/build/nanolight.exe --headless-render out/panel.png --frames 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-windows
+          path: out/panel.png
 
   # Needs a committed flake.lock (`nix flake lock`).
   nix:

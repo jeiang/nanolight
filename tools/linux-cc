@@ -1,8 +1,11 @@
 #!/bin/sh
-# The C compiler of the Linux builds: BLOOD_CC=tools/linux-cc.
+# The C compiler of the Linux builds, in the `bin` of a folder whose `include`
+# and `lib` hold what isn't in the system's own: tools/get-blood makes one, and
+# BLOOD_CC names it there. $NL_CLANG is the clang it runs.
 #
-# Blood refuses inline assembly in every package it fetches, and ui names the
-# libraries it links to in some, on ELF. Without __ELF__ it names none:
-# src/app/package.blood does. Blood also clears CPATH, so what isn't in the
-# system's own folders is said in NL_CFLAGS.
-exec "${NL_CLANG:-clang}" -Qunused-arguments -U__ELF__ $NL_CFLAGS "$@"
+# Blood lets a package it fetches read headers from the system's folders and
+# from the one beside the compiler alone. It refuses inline assembly in them
+# too, and ui names the libraries it links to in some, on ELF. Without __ELF__
+# it names none: src/app/package.blood does.
+here=$(dirname "$0")/..
+exec "${NL_CLANG:-clang}" -Qunused-arguments -U__ELF__ -isystem "$here/include" -L"$here/lib" "$@"

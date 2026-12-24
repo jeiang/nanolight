@@ -56,7 +56,7 @@ priv fn command(args: Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, 
 priv fn taken(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { nl.command.Failed } {
     let parsed = try { nl.config.parse(nl.command.read_text(path)?)? } catch {
         nl.config.Invalid { line, msg } => {
-            std.sys.Stdio.eprintln("$path:$line: $msg")
+            std.sys.Stdio.eprintln(if line > 0 { "$path:$line: $msg" } else { "$path: $msg" })
             return false
         }
         _ => ?

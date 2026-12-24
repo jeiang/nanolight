@@ -1,0 +1,25 @@
+name: Blood
+description: >-
+  Puts the compiler that workspace.blood pins on the PATH, with what this
+  system needs to build the app.
+runs:
+  using: composite
+  steps:
+    # In a container, as root.
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        apt-get update -qq
+        apt-get install -yqq --no-install-recommends ca-certificates curl git unzip \
+          binutils clang-19 libc6-dev libgcc-12-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
+          libwayland-dev libxcb-randr0-dev libxcb1-dev libxkbcommon-dev
+        echo "NL_CLANG=clang-19" >> "$GITHUB_ENV"
+        echo "BLOOD_CC=$RUNNER_TEMP/blood/bin/linux-cc" >> "$GITHUB_ENV"
+
+    - shell: bash
+      run: |
+        tools/get-blood "$RUNNER_TEMP/blood"
+        echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+
+    - shell: bash
+      run: blood pkg fetch

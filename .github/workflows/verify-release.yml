@@ -1,7 +1,7 @@
 # Checks a published release end to end on each macOS it promises to run on
-# (`zig build verify-release`: the files; `zig build verify-update`: a real
+# (tools/verify_release.blood: the files; tools/verify_update.blood: a real
 # first launch, a real update from the release before, and a lying feed
-# refused, with `zig build verify-typing` between). release.yml calls this
+# refused, with tools/verify_typing.blood between). release.yml calls this
 # before a release reaches anyone; run it by hand on any release, and a change
 # to these checks proves itself on its pull request against the newest release.
 name: Verify release
@@ -43,8 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Zig: build.zig.zon's minimum_zig_version.
-      - uses: mlugg/setup-zig@v2
+      - uses: ./.github/actions/blood
 
       # "from" is the published release just before "to" in the release list
       # (newest first), so that an older tag is never updated to from a newer
@@ -97,7 +96,7 @@ jobs:
 
       - name: The published files
         if: steps.which.outputs.to != ''
-        run: zig build verify-release -- "${{ steps.which.outputs.to }}"
+        run: blood run nl.tools.main -- verify-release "${{ steps.which.outputs.to }}"
 
       - name: First launch, update, refusals
         if: steps.which.outputs.from != ''
@@ -106,7 +105,7 @@ jobs:
           # A pull request changes the checks, not the published build they
           # run on: there the typing check reports, and a release must pass it.
           TYPING_EXPECT: ${{ github.event_name == 'pull_request' && 'any' || 'clean' }}
-        run: zig build verify-update -- "${{ steps.which.outputs.from }}" "${{ steps.which.outputs.to }}"
+        run: blood run nl.tools.main -- verify-update "${{ steps.which.outputs.from }}" "${{ steps.which.outputs.to }}"
 
       - uses: actions/upload-artifact@v4
         if: always()

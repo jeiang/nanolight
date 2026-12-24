@@ -1,0 +1,2 @@
+# Blood reads LF line endings on Windows too.
+* text=auto eol=lf

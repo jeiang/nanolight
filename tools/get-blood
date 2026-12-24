@@ -1,0 +1,42 @@
+#!/bin/sh
+# tools/get-blood FOLDER: what builds Nanolight on a machine without Nix.
+#
+# The Blood compiler that workspace.blood pins goes into FOLDER/bin, for the
+# PATH. On Linux also wgpu-native, which the app draws with, and beside it the
+# compiler to name as BLOOD_CC, FOLDER/bin/linux-cc. The library is static, so
+# that the program holds it: an update replaces the program alone. Each download
+# is checked against tools/get-blood.sha256.
+set -eu
+folder=$1
+here=$(cd "$(dirname "$0")" && pwd)
+blood=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' "$here/../workspace.blood")
+wgpu=v29.0.1.1
+mkdir -p "$folder/bin"
+
+# get URL TO: downloads, checks, and unpacks.
+get() {
+    file=${1##*/}
+    curl -fsSL --retry 3 -o "$folder/$file" "$1"
+    if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+    (cd "$folder" && grep " $file\$" "$here/get-blood.sha256" | $sum -c -)
+    case $file in
+        *.zip) unzip -qo "$folder/$file" -d "$2" ;;
+        *) tar -xzf "$folder/$file" -C "$2" ;;
+    esac
+    rm "$folder/$file"
+}
+
+release=https://github.com/anomalyco/blood/releases/download/v$blood/blood-$blood
+case $(uname -s)-$(uname -m) in
+    Darwin-arm64) get "$release-macos-arm64.tar.gz" "$folder/bin" ;;
+    Linux-x86_64) get "$release-linux-x86_64.tar.gz" "$folder/bin" ;;
+    Linux-aarch64) get "$release-linux-arm64.tar.gz" "$folder/bin" ;;
+    # Holds a bin folder itself.
+    MINGW*-x86_64 | MSYS*-x86_64) get "$release-windows-x86_64.zip" "$folder" ;;
+    *) echo "Blood has no build for $(uname -sm)" >&2; exit 1 ;;
+esac
+if [ "$(uname -s)" = Linux ]; then
+    get "https://github.com/gfx-rs/wgpu-native/releases/download/$wgpu/wgpu-linux-$(uname -m)-release.zip" "$folder"
+    rm "$folder/lib/libwgpu_native.so"
+    cp "$here/linux-cc" "$folder/bin/linux-cc"
+fi
