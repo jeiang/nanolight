@@ -1,5 +1,5 @@
 /// Nanolight: the launcher, its sync server and its release tools.
 Workspace {
     toolchain: "0.0.21"
-    members: ["src/core"]
+    members: ["src/core", "src/host"]
 }

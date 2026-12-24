@@ -1,0 +1,8 @@
+/// Nanolight's files: what it keeps on this computer, and what it reads from
+/// it. No window in it.
+Package {
+    name: "nanolight.host"
+    caps: [.Fs, .Env]
+    test_caps: [.Process, .Clock, .Random]
+    deps: [Dep { name: "nanolight.core" }]
+}

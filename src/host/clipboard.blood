@@ -1,0 +1,535 @@
+/// Clipboard history's store: what was copied (text, images, files), kept on
+/// disk for a while, searchable. No window and no clipboard in it.
+///
+/// On disk, in one folder: `index.json` (the entries, newest first) and
+/// `blobs/<hash>.png` (an image) or `blobs/<hash>.txt` (a text too long for
+/// the index). Everything stays on this computer: sync never carries it.
+/// Items from excluded apps, and items the source marked concealed or
+/// transient (password managers), are never stored, and nothing is stored
+/// while `Store.on` is false.
+namespace nl.clipboard
+
+@derive(Eq, Copy)
+pub enum Kind { Text, Image, File }
+
+/// The most of a kind's content kept; a watcher reads (and converts) nothing
+/// larger. A file entry is a copied list of files, as paths one a line.
+pub fn Kind.cap(k: Kind) -> u64 {
+    match k {
+        .Text => 10 << 20
+        .Image => 20 << 20
+        .File => 256 << 10
+    }
+}
+
+/// How `index.json` spells it.
+priv fn Kind.name(k: Kind) -> str {
+    match k {
+        .Text => "text"
+        .Image => "image"
+        .File => "file"
+    }
+}
+
+priv fn kind_named(name: str) -> Option<Kind> {
+    for k in [Kind.Text, .Image, .File] {
+        if k.name() == name { return .Some(k) }
+    }
+    .None
+}
+
+/// What a watcher saw on the clipboard. Of any kind when `concealed`: nothing
+/// of it was read then.
+pub struct Item {
+    kind: Kind
+    /// A text, or a file list's paths one a line.
+    text: str = ""
+    png: Vec<u8> = []
+    width: u32 = 0
+    height: u32 = 0
+    source: str = ""
+    /// Marked concealed or transient by the app that copied it.
+    concealed: bool = false
+}
+
+/// What a paste or a copy writes to the clipboard: the full text (a file
+/// list's paths one a line) or the PNG.
+pub enum Content {
+    Text { text: str },
+    File { paths: str },
+    Image { png: Vec<u8> },
+}
+
+/// The width and height a PNG's header gives, or none if it is not one.
+pub fn png_size(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len < 24 { return .None }
+    let magic: [u8; 8] = [0x89, 'P', 'N', 'G', 13, 10, 0x1A, 10]
+    for i in 0..magic.len {
+        if bytes[i] != magic[i] { return .None }
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' { return .None }
+    .Some((be32(bytes, 16), be32(bytes, 20)))
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for i in at..at + 4 { v = (v << 8) | b[i].to_u32() }
+    v
+}
+
+/// The most the history keeps of all its entries' content together (their
+/// `size`), whatever `max_entries` says (0 there limits only the count): past
+/// it, the oldest go first.
+const MAX_STORE_BYTES: u64 = 256 << 20
+/// A text longer than this goes to a blob.
+const INLINE_MAX: u64 = 4096
+/// What the index keeps of a text that went to a blob.
+pub const PREVIEW_MAX: u64 = 512
+/// How much of a text is matched against a search.
+const MATCH_MAX: u64 = 160
+
+/// One thing that was copied.
+pub struct Entry {
+    /// Of its kind and content: what makes a second copy the same entry.
+    hash: u64
+    kind: Kind
+    /// Text: the text, or its first `PREVIEW_MAX` bytes when the rest is in
+    /// a blob. File: the paths, one a line. Image: empty.
+    text: str
+    /// The whole content's bytes: the text, the PNG, the paths.
+    size: u64
+    width: u32 = 0
+    height: u32 = 0
+    /// Bundle ID, exe name or app ID of where it came from; empty if unknown.
+    source: str = ""
+    /// When it was last copied (Unix seconds).
+    at: i64
+    /// How many times it was copied.
+    count: u32 = 1
+}
+
+/// The seeds are part of the format on disk: a blob is named by its hash.
+pub fn hash(kind: Kind, bytes: [u8]) -> u64 {
+    let seed: u64 = match kind {
+        .Text => 1
+        .Image => 2
+        .File => 3
+    }
+    nl.wyhash.hash(bytes, seed)
+}
+
+// ----- the format on disk -----
+
+/// The version `index.json` is written in, and the one `load` reads.
+const FORMAT_VERSION: u32 = 1
+/// The largest `index.json` read; past it, the file is not this app's.
+const MAX_INDEX_BYTES: u64 = 256 << 20
+const INDEX: str = "index.json"
+const BLOBS: str = "blobs"
+/// User-only.
+const PRIVATE_DIR: u32 = 448
+
+priv fn hex16(h: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(h, 16, .Lower)
+    out.into_str() ?? ""
+}
+
+priv fn parse_hex(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() { v = (v << 4) | std.enc.hex_nibble(s.byte(i))?.to_u64() }
+    .Some(v)
+}
+
+/// The name in `blobs/` of the file that holds `e`'s content; none when the
+/// index holds it all.
+priv fn Entry.blob(e: Entry) -> Option<str> {
+    match e.kind {
+        .Image => .Some("${hex16(e.hash)}.png")
+        .Text => if e.text.len() < e.size { .Some("${hex16(e.hash)}.txt") } else { .None }
+        .File => .None
+    }
+}
+
+@derive(std.Json)
+priv struct DiskEntry {
+    hash: str
+    kind: str
+    text: str = ""
+    size: u64 = 0
+    w: u32 = 0
+    h: u32 = 0
+    source: str = ""
+    at: i64 = 0
+    count: u32 = 1
+}
+
+@derive(std.Json)
+priv struct Disk { v: u32 = 1, entries: Vec<DiskEntry> = [] }
+
+/// `index.json` as `load` reads it: the entries one by one, so a bad one is
+/// skipped alone.
+@derive(std.Json)
+priv struct DiskIn { v: u32 = 1, entries: Vec<std.json.Value> = [] }
+
+priv fn Entry.to_disk(e: Entry) -> DiskEntry {
+    DiskEntry {
+        hash: hex16(e.hash),
+        kind: e.kind.name(),
+        text: e.text.clone(),
+        size: e.size,
+        w: e.width,
+        h: e.height,
+        source: e.source.clone(),
+        at: e.at,
+        count: e.count,
+    }
+}
+
+priv fn from_disk(v: std.json.Value) -> Option<Entry> {
+    let d = try { std.json.decode<DiskEntry>(std.json.encode(v))? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(Entry {
+        hash: parse_hex(d.hash)?,
+        kind: kind_named(d.kind)?,
+        text: d.text,
+        size: d.size,
+        width: d.w,
+        height: d.h,
+        source: d.source,
+        at: d.at,
+        count: if d.count == 0 { 1 } else { d.count },
+    })
+}
+
+priv fn warn(what: str) needs { std.Log } { std.Log.warn("clipboard: $what") }
+
+/// Deletes what is at `path`; true when it is gone, a missing file included. A
+/// failure is logged: on these paths it means content may outlive a delete the
+/// person asked for.
+priv fn delete_if_there(path: str) -> bool needs { std.sys.Fs, std.Log } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true
+        e => {
+            warn("could not delete $path: ${e.kind.message()}")
+            false
+        }
+    }
+}
+
+/// The history. Read its list through `len`, `at` and `find`.
+pub struct Store {
+    /// Where it keeps its files; none keeps everything in memory.
+    dir: Option<str>
+    cfg: nl.config.Clipboard
+    /// The app's switch (`nl.prefs`): nothing records while it is off.
+    on: bool = true
+    /// False when the config file failed to load: nothing records, whatever
+    /// `on` says.
+    config_ok: bool = true
+    /// Newest first.
+    entries: Vec<Entry> = []
+    /// Counts every change, so a screen knows its list is stale.
+    gen: u64 = 0
+}
+
+// ----- the list -----
+
+pub fn Store.len(s: Store) -> u64 { s.entries.len() }
+
+/// The `i`th entry, newest first.
+pub fn Store.at(s: Store, i: u64) -> view Entry { s.entries[i] }
+
+pub fn Store.get(s: Store, h: u64) -> Option<Entry> { s.entries.find({ e => e.hash == h }) }
+
+// ----- what is kept -----
+
+pub fn Store.excluded(s: Store, source: str) -> bool {
+    !source.is_empty() && s.cfg.exclude_apps.any({ x => std.text.eq_ignore_ascii_case(x, source) })
+}
+
+/// Keeps `item` copied at `now`; whether the history changed. A copy of what is
+/// already kept makes it newest and counts it.
+pub fn Store.add(mut s: Store, move item: Item, now: i64) -> bool needs { std.sys.Fs, std.Log } {
+    if !s.on || !s.config_ok || item.concealed || s.excluded(item.source) { return false }
+    let kind = item.kind
+    let is_png = kind is .Image
+    let content: [u8] = if is_png { item.png } else { item.text }
+    if content.len == 0 || (!is_png && nl.text.trim(item.text, " \t\r\n").is_empty()) { return false }
+    if content.len > kind.cap() {
+        std.Log.info("clipboard: ${kind.name()} of ${content.len} bytes is over the ${kind.cap()} byte limit; not kept")
+        return false
+    }
+    let h = hash(kind, content)
+    if s.entries.find_index({ e => e.hash == h && e.kind == kind }) is .Some(i) {
+        let e = s.entries.remove(i) ?? return false
+        if e.count < std.u32.MAX { e.count += 1 }
+        e.at = now
+        if !item.source.is_empty() { e.source = item.source }
+        s.entries.insert(0, move e) ?? ()
+        let _ = s.changed()
+        return true
+    }
+    let spill = kind is .Text && s.dir is .Some(_) && content.len > INLINE_MAX
+    let e = Entry {
+        hash: h,
+        kind,
+        text: if is_png { "" } else if spill { nl.text.clip(item.text, PREVIEW_MAX).to_owned() } else { item.text.clone() },
+        size: content.len,
+        width: item.width,
+        height: item.height,
+        source: item.source.clone(),
+        at: now,
+    }
+    if !s.write_blob(e, content) { return false }
+    s.entries.insert(0, move e) ?? ()
+    s.enforce()
+    let _ = s.changed()
+    true
+}
+
+priv fn Store.blob_path(s: Store, e: Entry) -> Option<str> { .Some(join3(s.dir?, BLOBS, e.blob()?)) }
+
+priv fn join3(dir: str, sub: str, name: str) -> str { std.path.join(std.path.join(dir, sub), name) }
+
+/// False, logged, when the blob was not written.
+priv fn Store.write_blob(s: Store, e: Entry, content: [u8]) -> bool needs { std.sys.Fs, std.Log } {
+    let .Some(path) = s.blob_path(e) else { return true }
+    try {
+        make_private_dir(nl.paths.dirname(path))?
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(content.len)
+        bytes.push_bytes(content)
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        err => {
+            warn("could not write a blob: ${err.kind.message()}")
+            false
+        }
+    }
+}
+
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)? }
+}
+
+/// A failure is logged; the next `load` sweeps the file.
+priv fn Store.drop_blob(s: Store, e: Entry) needs { std.sys.Fs, std.Log } {
+    if s.blob_path(e) is .Some(path) { let _ = delete_if_there(path) }
+}
+
+/// A failed write is logged, and the next change writes the whole index again.
+/// False when it failed.
+priv fn Store.changed(mut s: Store) -> bool needs { std.sys.Fs, std.Log } {
+    s.gen += 1
+    let .Some(dir) = s.dir else { return true }
+    let disk = Disk { entries: s.entries.map({ e => e.to_disk() }) }
+    try {
+        std.sys.Fs.write(std.path.join(dir, INDEX), std.bytes.of_str(std.json.encode(disk)))?
+        true
+    } catch {
+        e => {
+            warn("could not write $INDEX: ${e.kind.message()}")
+            false
+        }
+    }
+}
+
+/// All of `e`'s content, from its blob when it has one; none when that is
+/// missing or unreadable.
+pub fn Store.read(s: Store, e: Entry) -> Option<Content> needs { std.sys.Fs, std.Log } {
+    let bytes = match e.blob() {
+        .Some(name) => {
+            let path = join3(s.dir?, BLOBS, name)
+            let read = try { std.sys.Fs.read_regular_bounded(path, e.kind.cap())? } catch {
+                err => {
+                    warn("could not read a blob: ${err.kind.message()}")
+                    return .None
+                }
+            }
+            read.into_vec()
+        }
+        .None => std.bytes.of_str(e.text)
+    }
+    .Some(match e.kind {
+        .Image => .Image { png: bytes }
+        .Text => .Text { text: (try bytes.into_str()).ok()? }
+        .File => .File { paths: e.text.clone() }
+    })
+}
+
+pub fn Store.remove(mut s: Store, h: u64) -> bool needs { std.sys.Fs, std.Log } {
+    let .Some(i) = s.entries.find_index({ e => e.hash == h }) else { return false }
+    let e = s.entries.remove(i) ?? return false
+    s.drop_blob(e)
+    let _ = s.changed()
+    true
+}
+
+/// Forgets everything, blobs included. False when something may still be on
+/// disk (each failure is logged); memory is empty either way.
+pub fn Store.clear(mut s: Store) -> bool needs { std.sys.Fs, std.Log } {
+    s.entries.clear()
+    // With no entries, the sweep deletes every blob.
+    let gone = s.sweep()
+    if s.dir is .Some(dir) { gone = delete_if_there(std.path.join(dir, "$INDEX.corrupt")) && gone }
+    if !s.changed() && s.dir is .Some(dir) {
+        // The old index still names what was copied: it must not stay.
+        gone = delete_if_there(std.path.join(dir, INDEX)) && gone
+    }
+    gone
+}
+
+/// Drops what is older than `retention_days`, then the oldest past
+/// `max_entries` or `MAX_STORE_BYTES`. Returns how many went.
+pub fn Store.prune(mut s: Store, now: i64) -> u64 needs { std.sys.Fs, std.Log } {
+    let before = s.entries.len()
+    if s.cfg.retention_days > 0 {
+        let cutoff = now - s.cfg.retention_days.to_i64() * 86400
+        for e in s.entries {
+            if e.at < cutoff { s.drop_blob(e) }
+        }
+        s.entries.retain { e => e.at >= cutoff }
+    }
+    s.enforce()
+    let gone = before - s.entries.len()
+    if gone > 0 { let _ = s.changed() }
+    gone
+}
+
+priv fn Store.enforce(mut s: Store) needs { std.sys.Fs, std.Log } {
+    let keep = keep_count(s.entries.view_of(), MAX_STORE_BYTES, s.cfg.max_entries.to_u64())
+    for i in keep..s.entries.len() { s.drop_blob(s.entries[i]) }
+    s.entries.truncate(keep)
+}
+
+/// How many of `entries` (newest first) stay: the newest while there are at
+/// most `max_entries` (0: any number) and their content is within `budget`.
+priv fn keep_count(entries: [Entry], budget: u64, max_entries: u64) -> u64 {
+    let total: u64 = 0
+    for e in entries { total = std.u64.saturating_add(total, e.size) }
+    let n = entries.len
+    while n > 0 && (total > budget || (max_entries > 0 && n > max_entries)) {
+        n -= 1
+        total = std.u64.saturating_sub(total, entries[n].size)
+    }
+    n
+}
+
+// ----- search -----
+
+/// The entries that match `query`, best first (newest first among equals), at
+/// most `max` of them. No query lists the newest. It matches the text's start,
+/// a file's name and the source app.
+pub fn Store.find(s: Store, query: str, max: u64) -> Vec<nl.search.Ranked> {
+    let q = nl.text.trim(query, " ")
+    let top = nl.search.Top { max }
+    for i in 0..s.entries.len() {
+        if q.is_empty() {
+            if i == max { break }
+            top.out.push(nl.search.Ranked { index: i, found: nl.search.Match { score: 0 } })
+        } else if matches(q, s.entries[i]) is .Some(found) {
+            top.offer(nl.search.Ranked { index: i, found })
+        }
+    }
+    top.out
+}
+
+priv fn matches(q: str, e: Entry) -> Option<nl.search.Match> {
+    let best: Option<nl.search.Match> = .None
+    match e.kind {
+        .Text => { best = nl.search.score_named(q, nl.text.clip(e.text, MATCH_MAX), [], nl.search.MIN_LOOSE_LONG) }
+        .File => {
+            for path in e.text.split_views("\n") {
+                best = better(best, nl.search.score_named(q, nl.paths.basename(path), [], nl.search.MIN_LOOSE_LONG))
+            }
+        }
+        .Image => {}
+    }
+    let .Some(via) = nl.search.score_named(q, e.source, [], nl.search.MIN_LOOSE_LONG) else { return best }
+    via.score -= nl.search.SOURCE_COST
+    better(best, .Some(via))
+}
+
+priv fn better(move a: Option<nl.search.Match>, move b: Option<nl.search.Match>) -> Option<nl.search.Match> {
+    let wins = match (a, b) {
+        (.Some(x), .Some(y)) => y.score > x.score
+        (.None, _) => true
+        _ => false
+    }
+    if wins { b } else { a }
+}
+
+// ----- the files -----
+
+/// Reads `index.json`. A missing one is an empty history. An entry that does
+/// not read is skipped (and its blob swept). An index of another version
+/// starts the history empty and is left as it is until the next change writes
+/// this version; one that is not an index at all is deleted (its text must not
+/// outlive Clear History). Either way its blobs are left alone.
+pub fn Store.load(mut s: Store, now: i64) needs { std.sys.Fs, std.Log } {
+    let .Some(dir) = s.dir else { return }
+    let path = std.path.join(dir, INDEX)
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_INDEX_BYTES)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return }
+        e => {
+            warn("$INDEX: ${e.kind.message()}; starting empty")
+            return
+        }
+    }
+    let disk = try { std.json.decode_bytes<DiskIn>(bytes.view_of())? } catch {
+        std.json.Bad { .. } => {
+            warn("$INDEX is damaged; deleting it, starting empty")
+            let _ = delete_if_there(path)
+            return
+        }
+    }
+    if disk.v != FORMAT_VERSION {
+        warn("$INDEX is version ${disk.v}, not $FORMAT_VERSION; starting empty")
+        return
+    }
+    for v in disk.entries {
+        if from_disk(v) is .Some(e) { s.entries.push(e) }
+    }
+    let skipped = disk.entries.len() - s.entries.len()
+    if skipped > 0 { warn("$INDEX: skipped $skipped entries that did not read") }
+    s.entries.sort_by { a, b => b.at.cmp(a.at) }
+    let _ = s.prune(now)
+    // A blob it could not delete is logged; the next launch sweeps again.
+    let _ = s.sweep()
+    s.gen += 1
+}
+
+/// Deletes the blobs no entry names, any other file in `blobs/`, and what an
+/// interrupted write of the index left. False when one may be left (logged).
+priv fn Store.sweep(s: Store) -> bool needs { std.sys.Fs, std.Log } {
+    let .Some(dir) = s.dir else { return true }
+    let named: Set<str> = Set.new()
+    for e in s.entries {
+        if e.blob() is .Some(name) { named.insert(name) }
+    }
+    let blobs = std.path.join(dir, BLOBS)
+    delete_in(blobs, { name => !named.contains(name) }) && delete_in(dir, { name => is_temp(name) })
+}
+
+/// Whether `name` is the index half written.
+priv fn is_temp(name: str) -> bool { name == "$INDEX.tmp" || name.starts_with(".$INDEX.") }
+
+/// Deletes the files of `dir` that `which` picks; false when one may be left.
+priv fn delete_in(dir: str, which: |str| -> bool) -> bool needs { std.sys.Fs, std.Log } {
+    let list = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return true }
+        e => {
+            warn("could not list $dir: ${e.kind.message()}")
+            return false
+        }
+    }
+    let gone = true
+    for f in list {
+        if which(f.name) { gone = delete_if_there(std.path.join(dir, f.name)) && gone }
+    }
+    gone
+}

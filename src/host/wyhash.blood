@@ -1,0 +1,64 @@
+/// Wyhash as Zig's standard library computes it (`std.hash.Wyhash`), which is
+/// not `std.hash.wyhash`: the clipboard's files are named by it.
+namespace nl.wyhash
+
+const SECRET: [u64; 4] = [0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3]
+
+priv fn word(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+priv fn half(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+pub fn hash(b: [u8], seed: u64) -> u64 {
+    let start = seed ^ std.hash.wymix(seed ^ SECRET[0], SECRET[1])
+    let state: [u64; 3] = [start, start, start]
+    let x: u64 = 0
+    let y: u64 = 0
+    if b.len > 16 {
+        let at: u64 = 0
+        while at + 48 < b.len {
+            for lane in 0..3 {
+                state[lane] = std.hash.wymix(word(b, at + 16 * lane) ^ SECRET[lane + 1], word(b, at + 16 * lane + 8) ^ state[lane])
+            }
+            at += 48
+        }
+        // Lanes nothing went through are equal, and cancel.
+        state[0] = state[0] ^ state[1] ^ state[2]
+        while at + 16 < b.len {
+            state[0] = std.hash.wymix(word(b, at) ^ SECRET[1], word(b, at + 8) ^ state[0])
+            at += 16
+        }
+        x = word(b, b.len - 16)
+        y = word(b, b.len - 8)
+    } else if b.len >= 4 {
+        let end = b.len - 4
+        let quarter = (b.len >> 3) << 2
+        x = (half(b, 0) << 32) | half(b, quarter)
+        y = (half(b, end) << 32) | half(b, end - quarter)
+    } else if b.len > 0 {
+        x = (b[0].to_u64() << 16) | (b[b.len >> 1].to_u64() << 8) | b[b.len - 1].to_u64()
+    }
+    let last = (x ^ SECRET[1]).mul_wide(y ^ state[0])
+    std.hash.wymix(last.lo ^ SECRET[0] ^ b.len, last.hi ^ SECRET[1])
+}
+
+test "the hash is the one Zig gives" {
+    let cases: [(u64, u64, u64); 13] = [
+        (0, 1, 0xb8dc5edd260f4037),
+        (1, 2, 0x23ab22371c62994b),
+        (3, 3, 0x56422e19c40bbe40),
+        (4, 1, 0xf21fbf3f27c0f211),
+        (8, 2, 0x11f091ab7c63cdd1),
+        (16, 3, 0x23d7f41a64b27341),
+        (17, 1, 0x04e84acb8532e19e),
+        (33, 2, 0x7f5e4c58a624015a),
+        (48, 3, 0x4616d667e55de995),
+        (49, 1, 0xe4f628f85629aff4),
+        (96, 2, 0xdaf01a5f8e53d66b),
+        (100, 2, 0x72539f7b940658b3),
+        (4097, 3, 0x8c8c924268ebbf9c),
+    ]
+    for (len, seed, want) in cases {
+        let bytes: Vec<u8> = Vec.from_fn<u8>(len, { i => ((i * 131 + 7) & 0xFF).to_u8() })
+        assert hash(bytes, seed) == want
+    }
+}

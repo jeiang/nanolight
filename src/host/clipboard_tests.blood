@@ -1,0 +1,270 @@
+namespace nl.clipboard
+
+const DAY: i64 = 86400
+
+priv fn text_item(text: str, source: str) -> nl.clipboard.Item {
+    nl.clipboard.Item { kind: .Text, text: text.clone(), source: source.clone() }
+}
+
+priv fn png_item(png: str) -> nl.clipboard.Item {
+    nl.clipboard.Item { kind: .Image, png: std.bytes.of_str(png), width: 1, height: 1 }
+}
+
+priv fn no_limits() -> nl.config.Clipboard { nl.config.Clipboard { retention_days: 0, max_entries: 0 } }
+
+priv fn in_memory(cfg: nl.config.Clipboard) -> nl.clipboard.Store { nl.clipboard.Store { dir: .None, cfg: cfg.clone() } }
+
+/// The store of the folder `dir`, as a launch at `now` finds it.
+priv fn opened(dir: str, now: i64) -> nl.clipboard.Store needs { std.sys.Fs, std.Log } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let s = nl.clipboard.Store { dir: .Some(dir.clone()), cfg: no_limits() }
+    s.load(now)
+    s
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(nl.paths.dirname(path).to_owned()) ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+test "a PNG's header gives its size" {
+    let header: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x03\x20\x00\x00\x02\x58"
+    assert png_size(header) == .Some((800, 600))
+    assert png_size("not a png at all, really not") is .None && png_size("") is .None
+}
+
+test "a copy is kept, newest first, and the same copy again bumps it" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let s = in_memory(no_limits())
+        assert s.add(text_item("one", "a"), 100) && s.add(text_item("two", "b"), 200)
+        assert s.at(0).text == "two"
+        assert s.add(text_item("one", "c"), 300)
+        assert s.len() == 2
+        assert s.at(0).text == "one" && s.at(0).count == 2 && s.at(0).at == 300 && s.at(0).source == "c"
+        // A bump with no source keeps the old one; another kind with the same bytes is another entry.
+        assert s.add(text_item("one", ""), 400)
+        assert s.at(0).source == "c" && s.len() == 2
+        assert s.add(nl.clipboard.Item { kind: .File, text: "one" }, 500)
+        assert s.len() == 3
+    }
+}
+
+test "nothing is stored when off, excluded, concealed, empty or too big" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let s = in_memory(nl.config.Clipboard { exclude_apps: ["com.bitwarden.desktop", "KeePassXC.exe"] })
+        s.on = false
+        assert !s.add(text_item("x", ""), 1)
+        s.on = true
+        s.config_ok = false
+        assert !s.add(text_item("x", ""), 1)
+        s.config_ok = true
+        assert !s.add(text_item("x", "com.Bitwarden.Desktop"), 1) && !s.add(text_item("x", "keepassxc.exe"), 1)
+        assert !s.add(nl.clipboard.Item { kind: .Text, text: "hunter2", concealed: true }, 1)
+        assert !s.add(text_item("", ""), 1) && !s.add(text_item(" \n\t", ""), 1)
+        assert !s.add(nl.clipboard.Item { kind: .Image }, 1)
+        assert !s.add(text_item("a".repeat(Kind.Text.cap() + 1), ""), 1)
+        assert s.len() == 0 && s.gen == 0
+        assert s.add(text_item("x", ""), 1)
+    }
+}
+
+test "pruning by age and by count" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let now = 100 * DAY
+        let s = in_memory(nl.config.Clipboard { retention_days: 7, max_entries: 3 })
+        let copies: Vec<(str, i64)> = [("old", -8 * DAY), ("edge", -6 * DAY), ("a", -3), ("b", -2), ("c", -1)]
+        for (text, ago) in copies { let _ = s.add(text_item(text, ""), now + ago) }
+        // Adding past the limit drops the oldest at once.
+        assert s.len() == 3 && s.at(0).text == "c" && s.at(2).text == "a"
+
+        let t = in_memory(nl.config.Clipboard { retention_days: 7, max_entries: 0 })
+        for (text, ago) in copies { let _ = t.add(text_item(text, ""), now + ago) }
+        assert t.prune(now) == 1 && t.prune(now) == 0
+        assert t.prune(now + 2 * DAY) == 1
+        assert t.at(2).text == "a"
+        t.cfg.retention_days = 0
+        assert t.prune(now + 1000 * DAY) == 0
+    }
+}
+
+priv fn sized(size: u64) -> nl.clipboard.Entry { nl.clipboard.Entry { hash: size, kind: .Text, text: "", size, at: 0 } }
+
+test "the size budget keeps the newest, up to its boundary" {
+    let list = [sized(1), sized(2), sized(4), sized(4)]
+    // Exactly the budget: all stay. One byte under: the oldest goes.
+    assert keep_count(list, 11, 0) == 4 && keep_count(list, 10, 0) == 3
+    assert keep_count(list, 3, 0) == 2 && keep_count(list, 100, 1) == 1 && keep_count(list, 0, 0) == 0
+    assert keep_count([], 0, 0) == 0
+}
+
+test "search matches text, file names and the source app, best first" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let s = in_memory(no_limits())
+        let _ = s.add(text_item("remember the milk", "com.apple.Notes"), 1)
+        let _ = s.add(text_item("milkshake recipe", "com.apple.Safari"), 2)
+        let files = "/Users/me/Documents/budget.xlsx\n/Users/me/a.txt"
+        let _ = s.add(nl.clipboard.Item { kind: .File, text: files, source: "com.apple.finder" }, 3)
+        let _ = s.add(nl.clipboard.Item { kind: .Image, png: [1], source: "com.apple.Preview" }, 4)
+        assert s.find("", 8).len() == 4 && s.find("", 8)[0].index == 0 && s.find("", 1).len() == 1
+        // A prefix beats a match inside.
+        let milk = s.find("milk", 8)
+        assert milk.len() == 2
+        assert s.at(milk[0].index).text == "milkshake recipe" && s.at(milk[1].index).text == "remember the milk"
+        let budget = s.find("budget", 8)
+        assert budget.len() == 1 && s.at(budget[0].index).kind == .File
+        let preview = s.find("preview", 8)
+        assert preview.len() == 1 && s.at(preview[0].index).kind == .Image
+        assert s.find("zzzzqq", 8).is_empty()
+    }
+}
+
+test "a long text goes to a blob and comes back whole; an image keeps its PNG" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let s = opened("/c", 0)
+        let long = "${"0123456789abcdef".repeat(INLINE_MAX / 16)}!"
+        assert s.add(text_item(long, ""), 1) && s.add(png_item("PNGdata"), 2)
+        let e = s.get(hash(.Text, long)) ?? sized(0)
+        assert e.size == long.len() && e.text.len() == PREVIEW_MAX
+        assert s.read(e) is .Some(.Text { text }) && text == long
+        let img = s.get(hash(.Image, "PNGdata")) ?? sized(0)
+        assert s.read(img) is .Some(.Image { png }) && png == std.bytes.of_str("PNGdata")
+        // A short text and a file list are all in the index.
+        let _ = s.add(nl.clipboard.Item { kind: .File, text: "/a/b" }, 3)
+        assert s.read(s.at(0)) is .Some(.File { paths }) && paths == "/a/b"
+        assert s.remove(img.hash) && !s.remove(img.hash)
+        let left = std.sys.Fs.list("/c/blobs")?
+        assert left.len() == 1 && left[0].name.ends_with(".txt")
+        std.sys.Fs.remove_tree("/c/blobs")?
+        assert s.read(e) is .None
+    }
+}
+
+test "the history survives a restart, newest first, and files nobody names are swept" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        {
+            let s = opened("/c", 0)
+            let _ = s.add(text_item("first", "a.b.App"), 10)
+            let _ = s.add(png_item("png1"), 20)
+            let _ = s.add(text_item("first", ""), 30)
+        }
+        for name in ["blobs/00000000000000ff.png", "index.json.tmp", ".index.json.blood-tmp-9-0"] { put("/c/$name", "orphan") }
+        let s = opened("/c", 40)
+        assert s.len() == 2
+        assert s.at(0).text == "first" && s.at(0).count == 2 && s.at(0).source == "a.b.App"
+        assert s.at(1).kind == .Image && s.at(1).width == 1
+        assert !there("/c/blobs/00000000000000ff.png") && !there("/c/index.json.tmp") && !there("/c/.index.json.blood-tmp-9-0")
+        assert s.read(s.at(1)) is .Some(.Image { png }) && png == std.bytes.of_str("png1")
+    }
+}
+
+test "an index too big for the budget is cut on load, oldest first" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        // Three entries of 100 MiB each (their size, not their bytes): the budget keeps two.
+        put("/c/index.json", r#"{"v":1,"entries":[
+            {"hash":"01","kind":"file","text":"/old","size":104857600,"at":1},
+            {"hash":"02","kind":"file","text":"/mid","size":104857600,"at":2},
+            {"hash":"03","kind":"file","text":"/new","size":104857600,"at":3}]}"#)
+        let s = opened("/c", 10)
+        assert s.len() == 2 && s.at(1).text == "/mid"
+    }
+}
+
+/// Byte for byte what the Zig builds write.
+const ZIG_INDEX: str = r#"{"v":1,"entries":[{"hash":"00000000000000aa","kind":"text","text":"hello","size":5,"w":0,"h":0,"source":"com.apple.Notes","at":300,"count":2},{"hash":"00000000000000bb","kind":"image","text":"","size":9,"w":800,"h":600,"source":"","at":200,"count":1},{"hash":"00000000000000cc","kind":"file","text":"/Users/me/a.txt","size":15,"w":0,"h":0,"source":"com.apple.finder","at":100,"count":1}]}"#
+
+test "an index a Zig build wrote loads, and is written back the same" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        put("/c/blobs/00000000000000bb.png", "png bytes")
+        put("/c/index.json", ZIG_INDEX)
+        let s = opened("/c", 400)
+        assert s.len() == 3
+        assert s.at(0).text == "hello" && s.at(0).count == 2 && s.at(0).source == "com.apple.Notes"
+        assert s.at(1).height == 600 && s.at(2).text == "/Users/me/a.txt"
+        assert s.read(s.at(1)) is .Some(.Image { png }) && png == std.bytes.of_str("png bytes")
+        assert s.add(text_item("new", ""), 500) && s.remove(hash(.Text, "new"))
+        std.r#test.assert_eq_str("index", std.sys.Fs.read_text("/c/index.json")?, ZIG_INDEX)
+    }
+}
+
+test "an entry that does not read is skipped, and the rest are kept" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        put("/c/blobs/000000000000000b.png", "only the bad entry's")
+        put("/c/index.json", r#"{"v":1,"entries":[{"hash":"zz","kind":"text","text":"bad hash"},
+            {"hash":"0b","kind":"sound","size":3,"at":7},
+            {"hash":"0c","kind":"text","text":7},
+            "not an entry",
+            {"hash":"0a","kind":"text","text":"y","at":5,"size":1},
+            {"hash":"0d","kind":"file","text":"/z","at":6,"size":2,"later":"field"}]}"#)
+        let s = opened("/c", 10)
+        assert s.len() == 2 && s.at(0).text == "/z" && s.at(1).text == "y"
+        // The skipped entry's blob is nobody's now.
+        assert !there("/c/blobs/000000000000000b.png")
+    }
+}
+
+test "an index of another version starts empty and is left alone" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let later = r#"{"v":2,"entries":[{"hash":"01","kind":"image","size":4}]}"#
+        put("/c/blobs/0000000000000001.png", "keep")
+        put("/c/index.json", later)
+        assert opened("/c", 1).len() == 0
+        assert std.sys.Fs.read_text("/c/index.json")? == later && there("/c/blobs/0000000000000001.png")
+    }
+}
+
+test "a corrupt index starts empty, is deleted, and its blobs are left alone" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        put("/c/index.json", r#"{"entries": [oops"#)
+        put("/c/blobs/0000000000000001.png", "keep")
+        let s = opened("/c", 1)
+        assert s.len() == 0 && !there("/c/index.json") && there("/c/blobs/0000000000000001.png")
+        assert s.add(text_item("fresh", ""), 2) && there("/c/index.json")
+    }
+}
+
+test "clear forgets everything, blobs and what older versions left too" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let s = opened("/c", 0)
+        let _ = s.add(text_item("a", ""), 1)
+        let _ = s.add(png_item("p"), 2)
+        for name in ["index.json.corrupt", "index.json.tmp", "blobs/0000000000000009.png.tmp"] { put("/c/$name", "secret") }
+        assert s.clear() && s.len() == 0
+        assert !there("/c/index.json.corrupt") && !there("/c/index.json.tmp") && std.sys.Fs.list("/c/blobs")?.is_empty()
+        assert opened("/c", 3).len() == 0
+    }
+}
+
+layer ReadOnly: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+    ..
+}
+
+test "clear that cannot write the index deletes it, and one that leaves a file says so" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let s = opened("/c", 0)
+        let _ = s.add(text_item("secret", ""), 1)
+        assert there("/c/index.json")
+        provide { ReadOnly } { assert s.clear() }
+        assert !there("/c/index.json")
+        // Something in blobs/ that cannot be deleted: memory is cleared, the caller told.
+        let _ = s.add(text_item("again", ""), 2)
+        put("/c/blobs/0000000000000001.png/x", "")
+        assert !s.clear() && s.len() == 0
+    }
+}
+
+test "the store's files are the user's only" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.Log.Null } {
+        std.r#test.with_temp_dir("clipboard", { dir =>
+            let s = opened(dir, 0)
+            let _ = s.add(png_item("p"), 1)
+            let blob = std.sys.Fs.list("$dir/blobs")?[0].name
+            for name in ["index.json", "blobs", "blobs/$blob"] {
+                assert (std.sys.Fs.stat("$dir/$name")?.mode & 63) == 0
+            }
+        })?
+    }
+}
