@@ -37,6 +37,8 @@ pub struct State {
     out: str = ""
     /// It runs on without its screen, which has gone.
     silent: bool = false
+    /// The form just came up: its first argument is to have the keys.
+    fresh: bool = false
     actions_open: bool = false
     act_sel: u64 = 0
     /// Said in the footer until the next key.
@@ -98,10 +100,11 @@ priv fn ask(mut p: nl.panel.Panel) {
     } else {
         .Form { title, fields, actions: [.Run] }
     })
+    s.fresh = true
     p.script = move s
 }
 
-priv fn run(mut p: nl.panel.Panel) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+priv fn run(mut p: nl.panel.Panel) needs { nl.kv.Store, std.Log } {
     p.script.out = ""
     p.script.actions_open = false
     let argv = nl.script_commands.command(p.script.text, p.script.file, nl.platform.windows())
@@ -203,7 +206,7 @@ pub fn closed(mut p: nl.panel.Panel) {
 
 // ----- keys -----
 
-pub fn act(mut p: nl.panel.Panel, i: u64) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+pub fn act(mut p: nl.panel.Panel, i: u64) needs { nl.kv.Store, std.Log } {
     let acts = p.script.acts()
     if i >= acts.len() { return }
     p.script.actions_open = false
@@ -217,7 +220,7 @@ pub fn act(mut p: nl.panel.Panel, i: u64) needs { nl.kv.Store, std.sys.Fs, std.L
     }
 }
 
-pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.Log } {
     p.script.note = ""
     p.script.note_bad = false
     let n = p.script.acts().len()
@@ -303,7 +306,7 @@ pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Ms
         nl.chrome.back(mut v, c, .Back)
         nl.chrome.say_cut(mut v, "title", title, nl.chrome.Ink { size: 17.0, face: ui.FACE_SEMIBOLD, color: c.text })
         if s.view is .Some(.Detail { loading: true, .. }) {
-            nl.chrome.say(mut v, "loading", "Loading…", nl.chrome.Ink { size: 12.0, color: c.sub.scale_alpha(0.7) })
+            nl.chrome.say(mut v, "loading", "Loading…", nl.chrome.Ink { size: 12.0, color: c.soft(c.sub, 0.7) })
         }
     }
     nl.chrome.hairline(mut v, "line", c)

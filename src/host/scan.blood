@@ -1,0 +1,212 @@
+/// What is found on this computer to list: the folders looked in for apps and
+/// script commands, a typed path's completions, and the system commands and
+/// settings panes it has.
+namespace nl.scan
+
+/// What a scan does after an entry: on to the next, or into it.
+@derive(Copy, Eq)
+pub enum Step { Next, Descend }
+
+/// Hands `visit` everything in `root`, and in each folder it descends into up
+/// to `depth` below, in name order. A folder that isn't there is passed over;
+/// one that can't be read is logged.
+pub fn walk(root: str, depth: u64, visit: |str, std.sys.DirEntry| -> Step) needs { std.sys.Fs, std.Log } {
+    let folders: Vec<(str, u64)> = [(root.clone(), depth)]
+    let i: u64 = 0
+    while i < folders.len() {
+        let (folder, left) = folders[i].clone()
+        i += 1
+        let entries = try { std.sys.Fs.list(folder)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => { continue }
+            std.sys.IoError { kind: .NotDir, .. } => { continue }
+            e => {
+                std.Log.warn("$folder could not be scanned: ${e.kind.message()}")
+                continue
+            }
+        }
+        for e in entries {
+            let path = std.path.join(folder, e.name)
+            if visit(path, e) == .Descend && left > 0 && (e.kind == .Dir || (e.kind == .Symlink && nl.dirs.is_folder(path))) {
+                folders.push((path, left - 1))
+            }
+        }
+    }
+}
+
+// ----- script commands -----
+
+/// The row that opens their folder, then the script commands in `roots` and in
+/// the folders in them, no deeper: the files whose header says they are one.
+pub fn scripts(roots: Vec<str>) -> Vec<nl.launchers.Script> needs { std.sys.Fs, std.Log } {
+    let out = [nl.script_commands.folder_row()]
+    for root in roots {
+        walk(root, 1) { path, e =>
+            if e.name.starts_with(".") { return .Next }
+            if e.kind == .Dir || (e.kind == .Symlink && nl.dirs.is_folder(path)) { return .Descend }
+            if script(path) is .Some(row) { out.push(row) }
+            .Next
+        }
+    }
+    out
+}
+
+priv fn script(path: str) -> Option<nl.launchers.Script> needs { std.sys.Fs, std.Log } {
+    let head = try { read_head(path, nl.script_commands.HEADER_BYTES_MAX)? } catch {
+        e => {
+            std.Log.warn("$path could not be read: ${e.kind.message()}")
+            return .None
+        }
+    }
+    let m = nl.script_commands.parse(std.text.from_utf8_lossy(head.view_of()))?
+    .Some(nl.script_commands.row(m, path))
+}
+
+/// The first `max` bytes of the file at `path`.
+priv fn read_head(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, 0, max, mut out)?
+    out
+}
+
+// ----- the Mac's apps -----
+
+/// Where apps are, in the order a name is first taken from.
+pub const MAC_ROOTS: [str; 3] = ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"]
+/// Finder is an app no root holds: it lives in CoreServices, among the
+/// system's agents, so it is listed by its path.
+const FINDER: str = "/System/Library/CoreServices/Finder.app"
+
+/// Every `.app` in the usual folders and those in `extra` (and one folder
+/// down, for Utilities and suites), named without `.app`.
+pub fn mac_apps(home: str, extra: Vec<str>) -> Vec<nl.launchers.App> needs { std.sys.Fs, std.Log } {
+    let out: Vec<nl.launchers.App> = []
+    for root in MAC_ROOTS { bundles(root, mut out) }
+    out.push(bundle(FINDER))
+    if !home.is_empty() { bundles(std.path.join(home, "Applications"), mut out) }
+    for root in extra { bundles(root, mut out) }
+    out
+}
+
+priv fn bundles(root: str, mut out: Vec<nl.launchers.App>) needs { std.sys.Fs, std.Log } {
+    walk(root, 1) { path, e =>
+        if e.name.starts_with(".") { return .Next }
+        if !e.name.ends_with(".app") { return .Descend }
+        out.push(bundle(path))
+        .Next
+    }
+}
+
+priv fn bundle(path: str) -> nl.launchers.App {
+    let name = nl.paths.basename(path)
+    nl.launchers.App {
+        name: name[..name.len() - ".app".len()].clone(),
+        path: path.clone(),
+        folder: nl.paths.basename(nl.paths.dirname(path)).to_owned(),
+    }
+}
+
+// ----- a typed path -----
+
+/// How many of a folder's entries are looked at to complete a path in it.
+const MAX_LOOKED_AT: u64 = 2048
+
+/// The path typed itself, when it is there, then its folder's entries that
+/// start with what follows its last slash.
+pub fn complete(query: str, home: str) -> nl.files.List needs { std.sys.Fs } {
+    let out = nl.files.List {}
+    let .Some(t) = nl.files.Typed.of(query, home) else { return out }
+    if (try nl.dirs.stat(t.clean)).ok() is .Some(s) {
+        out.add(t.clean, s.kind == .Dir, nl.search.Match { score: nl.search.EXACT_PATH })
+        out.exact = true
+        if !t.ends_in_slash { return out }
+    }
+    let looked: u64 = 0
+    for e in std.sys.Fs.list(t.dir) ?? [] {
+        looked += 1
+        if looked > MAX_LOOKED_AT || out.entries.len() == nl.files.MAX_ROWS { break }
+        let .Some(m) = t.completes(e.name) else { continue }
+        let path = std.path.join(t.dir, e.name)
+        if (try nl.dirs.stat(path)).ok() is .Some(s) { out.add(path, s.kind == .Dir, m) }
+    }
+    out
+}
+
+// ----- system commands and settings panes -----
+
+/// The system commands whose program is on this computer.
+pub fn commands() -> Vec<nl.commands.Command> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let out: Vec<nl.commands.Command> = []
+    for c in nl.commands.table(std.os.target()) {
+        if c.runs.find_index({ argv => on_path(path, argv[0]) }) is .Some(i) { out.push(c.with_run(i)) }
+    }
+    out
+}
+
+/// Whether `program` can be run by its name, or at its path.
+priv fn on_path(path: str, program: str) -> bool needs { std.sys.Fs } {
+    if std.path.OsPath.from_str(program).is_absolute() { return runs(program) }
+    let win = nl.platform.windows()
+    let name = if win { "$program.exe" } else { program.clone() }
+    for dir in path.split(if win { ";" } else { ":" }) {
+        if std.path.OsPath.from_str(dir).is_absolute() && runs(std.path.join(dir, name)) { return true }
+    }
+    false
+}
+
+priv fn runs(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(s) = (try nl.dirs.stat(path)).ok() else { return false }
+    s.kind == .File && (nl.platform.windows() || (s.mode & 0o111u16) != 0u16)
+}
+
+/// The panes this Mac has.
+pub fn panes() -> Vec<nl.settings_panes.Pane> needs { std.sys.Fs } {
+    if !nl.platform.panes() { return [] }
+    let out = nl.settings_panes.all()
+    let there: Set<str> = Set.new()
+    for folder in nl.settings_panes.FOLDERS {
+        for e in std.sys.Fs.list(folder) ?? [] { there.insert(e.name.clone()) }
+    }
+    out.retain { p => there.contains("${p.appex}.appex") }
+    out
+}
+
+test "apps are found a folder down, by name, and nothing hidden" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        for d in ["/Applications/Safari.app/Contents", "/Applications/Suite/Tool.app", "/Applications/.Hidden.app", "/Applications/Suite/Deep/Far.app", "/Users/me/Applications/Mine.app"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        let found = [a.name.clone() for a in mac_apps("/Users/me", [])]
+        assert found == ["Safari", "Tool", "Finder", "Mine"]
+        assert mac_apps("", ["/Users/me/Applications"]).any({ a => a.name == "Mine" && a.folder == "Applications" })
+    }
+}
+
+test "script commands are the files whose header says so" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/s/sub/deeper")?
+        let hello = "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title Say hello\n# @raycast.mode compact\n"
+        std.sys.Fs.write("/s/hello.sh", std.bytes.of_str(hello))?
+        std.sys.Fs.write("/s/sub/again.sh", std.bytes.of_str(hello))?
+        std.sys.Fs.write("/s/sub/deeper/far.sh", std.bytes.of_str(hello))?
+        std.sys.Fs.write("/s/.hidden.sh", std.bytes.of_str(hello))?
+        std.sys.Fs.write("/s/plain.sh", std.bytes.of_str("echo"))?
+        let files = [(s.file ?? "").clone() for s in scripts(["/s", "/nowhere"])]
+        assert files == ["", "/s/hello.sh", "/s/sub/again.sh"]
+    }
+}
+
+test "a typed path lists itself, then what its folder has" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/me/Documents")?
+        std.sys.Fs.make_dir_all("/Users/me/Downloads")?
+        std.sys.Fs.write("/Users/me/.dots", [])?
+        let l = complete("~/do", "/Users/me")
+        assert !l.exact && l.entries.len() == 2 && l.entries[0].folder
+        let all = complete("~/", "/Users/me")
+        assert all.exact && all.entries[0].path == "/Users/me" && all.entries.len() == 3
+        assert complete("~/.d", "/Users/me").entries[0].name() == ".dots"
+    }
+}

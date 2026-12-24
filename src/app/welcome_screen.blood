@@ -31,7 +31,7 @@ priv fn examples() -> Vec<(str, str, str)> {
     [app, ("2^10 * 3", "Do math", math), ("liquid glass", "Search the web", "sparkles")]
 }
 
-pub fn start(mut p: nl.panel.Panel) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+pub fn start(mut p: nl.panel.Panel) needs { nl.kv.Store, std.Log } {
     p.open(.Welcome)
     let skip_key = p.welcome.skip_key
     p.welcome = State { step: if skip_key { .Try } else { .Key }, choice: p.choice, skip_key }
@@ -40,7 +40,7 @@ pub fn start(mut p: nl.panel.Panel) needs { nl.kv.Store, std.sys.Fs, std.Log } {
 
 pub fn State.clash(s: State) -> nl.shortcut_clash.Clash { nl.shortcut_clash.clash(s.choice, s.holders) }
 
-pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.Log } {
     match (p.welcome.step, k) {
         (.Key, .Left) => { p.welcome.choice = p.welcome.choice.step(true) }
         (.Key, .Right) => { p.welcome.choice = p.welcome.choice.step(false) }
@@ -55,16 +55,16 @@ pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.
 }
 
 /// A first search clicked, or chosen by its number.
-pub fn pick(mut p: nl.panel.Panel, i: u64) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+pub fn pick(mut p: nl.panel.Panel, i: u64) needs { nl.kv.Store, std.Log } {
     let list = examples()
     if p.welcome.step == .Done && i < list.len() {
         let (query, _, _) = list[i]
-        finish(mut p, query.clone())
+        finish(mut p, query)
     }
 }
 
 /// Done: into the launcher, with `query` typed.
-priv fn finish(mut p: nl.panel.Panel, query: str) needs { nl.kv.Store, std.sys.Fs, std.Log } {
+priv fn finish(mut p: nl.panel.Panel, query: str) needs { nl.kv.Store, std.Log } {
     p.leave(.Closed)
     p.query.set(query)
     p.rebuild()
@@ -84,7 +84,7 @@ pub fn tried(mut p: nl.panel.Panel) { if p.welcome.reopened { p.welcome.step = .
 /// Uses the key chosen, if it is not the one in use: using one syncs it, over
 /// another machine's.
 priv fn use_choice(mut p: nl.panel.Panel) needs { nl.kv.Store, std.Log } {
-    if p.welcome.choice != p.choice { p.use_key(p.welcome.choice, true) }
+    if p.welcome.choice != p.choice { p.use_key(p.welcome.choice, .Here) }
 }
 
 /// The welcome's one way out: kept as done, with the key shown on the key step
@@ -131,7 +131,7 @@ pub fn draw(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Ms
     nl.chrome.footer(mut v, c, keys) { mut v =>
         for i in first..3 {
             let on = i == at
-            let color = if on { c.text.scale_alpha(0.7) } else { c.sub.scale_alpha(0.3) }
+            let color = if on { c.soft(c.text, 0.7) } else { c.soft(c.sub, 0.3) }
             let st = v.style(ui.Style { corners: .Capsule, bg: .Some(color) })
             v.rect("dot$i", ui.Box { w: nl.chrome.fixed(if on { 16.0 } else { 6.0 }), h: nl.chrome.fixed(6.0), style: st })
         }
@@ -158,7 +158,7 @@ priv fn key_step(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) 
         }
         status(s, c, mut v)
         let sure = "No permissions to grant: the shortcut works as it is."
-        nl.chrome.say(mut v, "sure", sure, nl.chrome.Ink { size: 12.0, color: c.sub.scale_alpha(0.7) })
+        nl.chrome.say(mut v, "sure", sure, nl.chrome.Ink { size: 12.0, color: c.soft(c.sub, 0.7) })
     }
 }
 
@@ -175,7 +175,7 @@ priv fn status(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
     } else {
         "$names ${if clash.launchers.len() == 1 { "is" } else { "are" }} running and may answer $keys too."
     }
-    let st = v.style(ui.Style { radius: 10.0, bg: .Some(color.scale_alpha(0.1)) })
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(c.soft(color, 0.1)) })
     v.col("status", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         v.row("said", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             let name = if clash.clear() { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }
@@ -204,7 +204,7 @@ priv fn try_step(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) 
         v.row("caps", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
             for held in s.choice.held() {
                 big_cap(held, s.reopened, c, mut v)
-                nl.chrome.say(mut v, "plus-$held", "+", nl.chrome.Ink { size: 20.0, face: ui.FACE_MEDIUM, color: c.sub.scale_alpha(0.6) })
+                nl.chrome.say(mut v, "plus-$held", "+", nl.chrome.Ink { size: 20.0, face: ui.FACE_MEDIUM, color: c.soft(c.sub, 0.6) })
             }
             big_cap(s.choice.key(), s.reopened, c, mut v)
         }
@@ -222,8 +222,8 @@ priv fn try_step(s: State, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) 
 priv fn big_cap(legend: str, lit: bool, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
     let st = v.style(ui.Style {
         radius: 14.0,
-        bg: .Some(if lit { c.text.scale_alpha(0.22) } else { c.tile }),
-        border: .Some(if lit { c.text.scale_alpha(0.45) } else { c.rim }),
+        bg: .Some(if lit { c.soft(c.text, 0.22) } else { c.tile }),
+        border: .Some(if lit { c.soft(c.text, 0.45) } else { c.rim }),
         border_w: 1.0,
         animate: true,
     })
@@ -234,10 +234,10 @@ priv fn big_cap(legend: str, lit: bool, c: nl.palette.Palette, mut v: ui.View<nl
 }
 
 priv fn tick(what: str, on: bool, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
-    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { c.ok().scale_alpha(0.16) } else { c.tile }) })
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { c.soft(c.ok(), 0.16) } else { c.tile }) })
     v.row(what, ui.Box { w: .Hug, h: nl.chrome.fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         let name = if on { "checkmark.circle.fill" } else { "circle" }
-        nl.chrome.symbol(mut v, "symbol", name, 15.0, 13.0, 0u8, if on { c.ok() } else { c.sub.scale_alpha(0.6) })
+        nl.chrome.symbol(mut v, "symbol", name, 15.0, 13.0, 0u8, if on { c.ok() } else { c.soft(c.sub, 0.6) })
         nl.chrome.say(mut v, "text", what, nl.chrome.Ink { size: 12.5, face: ui.FACE_MEDIUM, color: if on { c.text } else { c.sub } })
     }
 }

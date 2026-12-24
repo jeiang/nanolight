@@ -3,7 +3,24 @@
 /// Nothing moves while nothing happens: frames come from keys.
 namespace nl.view
 
-pub const FIELD: str = "field"
+const FIELD: str = "field"
+
+/// What is to have the keys: the panel's field, or the first argument of a
+/// script's form that just came up.
+pub fn focus(mut p: nl.panel.Panel) -> Option<ui.Id> {
+    let panel = ui.key("app").child("panel")
+    match p.screen {
+        .Rows | .Clipboard => .Some(panel.child("head").child("search").child(FIELD))
+        .Script => {
+            if !p.script.fresh { return .None }
+            p.script.fresh = false
+            let .Some(.Form { fields, .. }) = p.script.view else { return .None }
+            let .Some(i) = fields.find_index({ f => f.kind != .Dropdown }) else { return .None }
+            .Some(panel.child("mid").child("form").index(fields[i].slot).child("text"))
+        }
+        _ => .None
+    }
+}
 
 /// How fast the highlight slides between rows.
 const SLIDE: ui.motion.Token = ui.motion.Token {
@@ -94,7 +111,7 @@ pub fn field(p: nl.panel.Panel, c: nl.palette.Palette, size: f32, hint: str, mor
         pad: ui.Insets.zero(),
         bg: .Some(ui.Color.clear()),
     })
-    let h = nl.chrome.fixed(size * 1.6)
+    let h = nl.chrome.fixed(size * 1.25)
     v.stack("search", ui.Box { h, align: .Center }) { mut v =>
         if !more.is_empty() && !empty {
             let faint = v.style(ui.Style { font, color: .Some(c.placeholder().scale_alpha(0.7)) })
@@ -117,7 +134,7 @@ pub fn empty(said: str, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
 priv fn launcher(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.Msg>) {
     v.row("head", ui.Box { h: nl.chrome.fixed(nl.chrome.HEADER_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
         nl.chrome.symbol(mut v, "glyph", p.theme.glyph(), 22.0, 19.0, 1u8, p.theme.hue(c.dark) ?? c.sub)
-        field(p, c, p.theme.field_size(), "Search apps, do math, search the web…", p.completion(), mut v)
+        field(p, c, p.theme.field_size(), "Search apps, do math, search the web…", if p.screen == .Rows { p.completion() } else { "" }, mut v)
     }
     if p.screen is .Page { .. } {
         // Under the page, until it draws.
@@ -288,7 +305,7 @@ priv fn runs(text: str, hits: Vec<u64>, plain: f32, c: nl.palette.Palette, mut v
             let ink = if lit {
                 nl.chrome.Ink { face: ui.FACE_SEMIBOLD, color: c.text }
             } else {
-                nl.chrome.Ink { face: ui.FACE_MEDIUM, color: c.text.scale_alpha(plain) }
+                nl.chrome.Ink { face: ui.FACE_MEDIUM, color: c.soft(c.text, plain) }
             }
             nl.chrome.say(mut v, "run$from", text[from..to], ink)
             from = to
@@ -302,7 +319,7 @@ priv fn card(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.M
     let asked = if p.res.expr.is_empty() { p.words().to_owned() } else { p.res.expr.clone() }
     let half = ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }
     v.col("asked", half) { mut v =>
-        let ink = nl.chrome.Ink { size: 20.0, face: ui.FACE_MEDIUM, color: c.text.scale_alpha(0.8) }
+        let ink = nl.chrome.Ink { size: 20.0, face: ui.FACE_MEDIUM, color: c.soft(c.text, 0.8) }
         nl.chrome.say(mut v, "text", nl.text.trim(asked, " =").to_owned(), ink)
     }
     let round = v.style(ui.Style { corners: .Circle, bg: .Some(c.tile) })
@@ -313,7 +330,7 @@ priv fn card(p: nl.panel.Panel, c: nl.palette.Palette, mut v: ui.View<nl.panel.M
         nl.chrome.say(mut v, "text", p.res.answer, nl.chrome.Ink { size: 28.0, face: ui.FACE_SEMIBOLD, color: c.text })
         let label = if !p.res.note.is_empty() { p.res.note } else { p.res.hex }
         if p.copied {
-            let st = v.style(ui.Style { radius: 6.0, bg: .Some(c.ok().scale_alpha(0.16)) })
+            let st = v.style(ui.Style { radius: 6.0, bg: .Some(c.soft(c.ok(), 0.16)) })
             v.row("copied", ui.Box { w: .Hug, h: nl.chrome.fixed(20.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
                 nl.chrome.symbol(mut v, "tick", "checkmark", 12.0, 10.0, 3u8, c.ok())
                 nl.chrome.say(mut v, "text", "Copied", nl.chrome.Ink { size: 11.0, face: ui.FACE_MEDIUM, color: c.ok() })

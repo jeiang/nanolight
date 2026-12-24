@@ -10,4 +10,13 @@ Package {
         Dep { name: "nanolight.core" },
         Dep { name: "nanolight.host", caps: [.Env, .Fs] },
     ]
+    ffi: Ffi {
+        symbols: ["nl_*"]
+        macos: Link {
+            c_sources: ["native/mac.m"]
+            include_dirs: ["native"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Carbon", "Cocoa", "ServiceManagement", "WebKit"]
+        }
+    }
 }

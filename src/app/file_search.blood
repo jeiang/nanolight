@@ -1,0 +1,92 @@
+/// Files found by name through the Mac's Spotlight: `mdfind`, asked a tier of
+/// matches after another (nl.spotlight), each for a moment.
+namespace nl.file_search
+
+const TIER_NS: u64 = 500_000_000
+const ALL_NS: u64 = 2_000_000_000
+const MAX_LINES: u64 = 256
+const MAX_BYTES: u64 = 1 << 20
+
+/// What is looked for, and where.
+pub struct Query {
+    words: str
+    home: str
+    /// Folders, one a line; none: the home folder.
+    locations: str
+    /// Left out besides nl.spotlight's own: names and folders, one a line.
+    exclusions: str
+}
+
+/// The files whose names match; none when Spotlight can't be asked. Waits for
+/// it: not for the main thread.
+pub fn find(q: Query) -> Option<nl.files.List> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.Log } {
+    if !nl.spotlight.eligible(q.words) { return .None }
+    let places: Vec<str> = []
+    let asked = if nl.text.words(q.locations).is_empty() { q.home } else { q.locations }
+    for line in asked.split("\n") {
+        let place = nl.text.words(line).to_owned()
+        let .Some(path) = nl.paths.expand(place, q.home) else { continue }
+        if !path.starts_with("/") { continue }
+        places.push("-onlyin")
+        places.push(path)
+    }
+    if places.is_empty() { return .None }
+    let out = nl.files.List {}
+    let answered = false
+    let until = std.sys.Clock.now() + ALL_NS
+    for tier in nl.spotlight.TIERS {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let args = places.clone()
+        args.push(nl.spotlight.predicate(q.words, tier))
+        let left = until - now
+        let .Some(paths) = lines(args, if left < TIER_NS { left } else { TIER_NS }) else { continue }
+        answered = true
+        for path in paths { candidate(mut out, q, path) }
+    }
+    if answered { .Some(out) } else { .None }
+}
+
+/// The first lines `mdfind` prints within `limit_ns`; none when it can't run
+/// or says nothing in that time.
+priv fn lines(args: Vec<str>, limit_ns: u64) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Process, std.Log } {
+    let until = std.sys.Clock.now() + limit_ns
+    let cmd = std.sys.Command { program: "/usr/bin/mdfind", args: args.clone(), cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, how)?
+        let bytes = std.bytes.Bytes.new()
+        let whole = false
+        while bytes.len() < MAX_BYTES {
+            let now = std.sys.Clock.now()
+            if now >= until { break }
+            let read = child.read_stdout_within(mut bytes, until - now) ?? 0
+            if read == 0 {
+                whole = std.sys.Clock.now() < until
+                break
+            }
+        }
+        (move child).abort()
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        // The last line may be half of one.
+        let shown = if whole { text.len() } else { (try text.rfind("\n")).ok() ?? 0 }
+        let out = [l.clone() for l in text[..shown].clone().split("\n") if !l.is_empty()]
+        out.truncate(MAX_LINES)
+        if whole || !out.is_empty() { .Some(out) } else { .None }
+    } catch {
+        e => {
+            std.Log.warn("file search: mdfind didn't run: ${e.kind.message()}")
+            .None
+        }
+    }
+}
+
+priv fn candidate(mut out: nl.files.List, q: Query, path: str) needs { std.sys.Fs } {
+    if !path.starts_with("/") || nl.spotlight.excluded(path, q.exclusions, q.home) { return }
+    // Spotlight also folds diacritics, which the matcher does not: those come
+    // below what it can score.
+    let m = nl.search.score(q.words, nl.paths.basename(path)) ?? nl.search.Match { score: 0 }
+    let n = out.entries.len()
+    if n == nl.files.MAX_ROWS && m.score <= out.entries[n - 1].found.score { return }
+    if (try nl.dirs.stat(path)).ok() is .Some(s) { out.add(path, s.kind == .Dir, m) }
+}

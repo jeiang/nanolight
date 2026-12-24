@@ -230,7 +230,7 @@ priv fn rows(s: State, now: i64, c: nl.palette.Palette, mut v: ui.View<nl.panel.
             let app = app_name(e.source)
             let from = if app.is_empty() { "" } else { " · $app" }
             let what = "${label(e.kind)}$from · ${nl.clock.ago(now - e.at)}"
-            nl.chrome.say(mut v, "what", what, nl.chrome.Ink { size: 12.0, color: c.sub.scale_alpha(0.85) })
+            nl.chrome.say(mut v, "what", what, nl.chrome.Ink { size: 12.0, color: c.soft(c.sub, 0.85) })
         }
         v.on_click(.Pick(i))
     }
@@ -271,7 +271,7 @@ priv fn detail(e: nl.clipboard.Entry, now: i64, c: nl.palette.Palette, mut v: ui
     v.spacer("gap", nl.chrome.fixed(1.0), .Fill)
     let times = if e.count == 1 { "time" } else { "times" }
     let said = "Copied ${e.count} $times · last ${nl.clock.ago(now - e.at)}"
-    nl.chrome.say(mut v, "count", said, nl.chrome.Ink { size: 11.5, color: c.sub.scale_alpha(0.85) })
+    nl.chrome.say(mut v, "count", said, nl.chrome.Ink { size: 11.5, color: c.soft(c.sub, 0.85) })
 }
 
 test "how entries read" {

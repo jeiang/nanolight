@@ -1,3 +1,120 @@
+/// Nanolight: a launcher that opens over everything on ⌘Space, or the key
+/// picked in its welcome, or from its menu bar icon; finds apps as you type
+/// (initials too: "ss" is System Settings), answers math, and hands anything
+/// else to your quicklinks (Google, Claude, Grok…), with Google's completions
+/// of it and its results in the panel. It lives in the menu bar: no Dock icon,
+/// nothing drawn while idle.
 namespace nl.main
 
-pub fn main() -> u8 { 0 }
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, nl.log.Stderr, nl.native.Os, ui.WindowHost } {
+        // What the updater asks a downloaded copy.
+        if asked("--version") {
+            std.sys.Stdio.write_out(std.bytes.of_str("nanolight ${nl.build.VERSION}\n").view_of()) ?? ()
+            return 0
+        }
+        // The running copy's panel: Wayland's shortcut runs this.
+        if asked("--toggle") { return if nl.native.Os.send_toggle() == 1 { 0 } else { 1 } }
+        if asked("--headless-render") { return picture() }
+        if nl.platform.mac() {
+            provide { nl.kv.Store.Defaults } { run() }
+        } else {
+            provide { nl.kv.Store.File(std.path.join(nl.dirs.data() ?? ".", "kv.json")) } { run() }
+        }
+    }
+}
+
+priv fn asked(what: str) -> bool needs { std.sys.Env } {
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == what { return true }
+        i += 1
+    }
+    false
+}
+
+/// A picture of the panel, and out: no one's config, and no one's settings.
+priv fn picture() -> u8 needs { nl.native.Os, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.Log } {
+    provide { nl.kv.Store.Memory } {
+        let a = nl.app.start(.Unusable)
+        ui.app.run(nl.chrome.APP_NAME, nl.chrome.WIDTH, a.panel.height(), a, { a, mut v => window(a, mut v) }, { mut _a, move m, mut _cmds => { let _ = m } })
+    }
+}
+
+/// The window's content: the panel alone.
+priv fn window(a: nl.app.App, mut v: ui.View<nl.app.Msg>) {
+    v.scope("app", { move m => .Panel(m) }, { mut v => nl.view.draw(a.panel, mut v) })
+}
+
+priv fn tell(mut r: ui.app.Runner<ui.app.Main, nl.app.Msg>, mut a: nl.app.App, move m: nl.app.Msg) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    let _ = r.send(mut a, ui.app.MAIN, move m, { mut a, move m, mut _cmds => a.on(m) })
+}
+
+/// The system's frosted glass, under the panel's own tint. Not its liquid
+/// glass: that draws an opaque black line just outside its sides.
+priv fn glass(dark: bool) -> ui.GlassKnobs {
+    ui.GlassKnobs {
+        glass_opacity: 0.0
+        frost_opacity: 1.0
+        tint_alpha: 0.0
+        corner_radius: nl.chrome.RADIUS
+        tint_rgb: 0u32
+        style: .Regular
+        appearance: if dark { .Dark } else { .Light }
+    }
+}
+
+priv fn run() -> u8 needs { nl.kv.Store, nl.native.Os, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    let loaded = nl.config_file.load(nl.dirs.config_candidates())
+    nl.config.apply(loaded, std.sys.Clock.wall().ns / 1_000_000_000)
+    // The newest launch is the one that stays. Before anything is written: an
+    // older copy's clipboard, counts and switches are not both copies' to write.
+    if nl.native.Os.claim() == 2 { std.Log.warn("an older copy didn't quit; both run") }
+    provide { nl.work.Work.Live } {
+        scope {
+            let lanes = fork { std.tasks.for_n_unordered(nl.work.LANES.len, nl.work.LANES.len, { i => nl.work.serve(nl.work.LANES[i]) }) }
+            live(nl.app.start(loaded))
+            lanes.cancel()
+        }
+    }
+    0
+}
+
+/// The app's loop, until it quits: the process ends with it, whatever its
+/// lanes still wait for.
+priv fn live(move a: nl.app.App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    let r = ui.app.Runner.open<ui.app.Main, nl.app.Msg>()
+    r.set_quit_policy(.Explicit)
+    let begun = false
+    while !a.quit && r.next(
+        mut a,
+        { a, mut sh => a.shell(mut sh) },
+        { _, a, mut v => window(a, mut v) },
+        { mut a, move m, mut cmds =>
+            a.on(m)
+            if nl.view.focus(mut a.panel) is .Some(id) { cmds.focus(id) }
+        },
+    ) {
+        if !begun {
+            begun = true
+            nl.native.Os.prepare()
+            nl.native.Os.wake(r.window_handle(ui.app.MAIN))
+            r.with_window(ui.app.MAIN, { mut w => { let _ = w.set_glass(glass(a.panel.dark)) } })
+            a.begin()
+            r.invalidate(ui.app.MAIN)
+        }
+        while nl.native.next_event() is .Some(e) { tell(mut r, mut a, .Event(e)) }
+        while nl.work.Work.told() is .Some(d) { tell(mut r, mut a, .Done(d)) }
+        if a.fade && a.visible {
+            a.fade = false
+            nl.native.Os.fade_in()
+        }
+        if a.uncover {
+            a.uncover = false
+            nl.native.Os.page_show()
+        }
+    }
+    let _ = a.install()
+    std.sys.Process.exit(0)
+    r.close()
+}

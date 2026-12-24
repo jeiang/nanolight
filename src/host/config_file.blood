@@ -1,0 +1,45 @@
+/// config.toml found and read.
+namespace nl.config_file
+
+/// The first of `candidates` there is, read. A script runs with its folder as
+/// the working directory, so a relative `[script_commands] dirs` entry is
+/// taken from the config file's folder.
+pub fn load(candidates: Vec<str>) -> nl.config.Loaded needs { nl.kv.Store, std.sys.Fs, std.Log } {
+    for path in candidates {
+        let bytes = try { std.sys.Fs.read_regular_bounded(path, nl.config.MAX_BYTES)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => { continue }
+            e => {
+                std.Log.warn("$path: ${e.kind.message()}; using the defaults")
+                return .Unusable
+            }
+        }
+        let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+            _ => {
+                std.Log.warn("$path: not UTF-8 text; using the defaults")
+                return .Unusable
+            }
+        }
+        let parsed = try { nl.config.parse(text)? } catch {
+            nl.config.Invalid { line, msg } => {
+                let at = if line > 0 { "$path:$line" } else { path.clone() }
+                std.Log.warn("$at: $msg; using the defaults")
+                return .Unusable
+            }
+        }
+        for what in parsed.ignored { std.Log.warn("$path: $what; ignored") }
+        let c = parsed.config.clone()
+        c.script_dirs = [from_folder(d, path) for d in c.script_dirs]
+        return .File(c)
+    }
+    if nl.prefs.has(.ConfigSeen) {
+        std.Log.warn("no config.toml found, but one was applied before; clipboard history is paused until it is found")
+        return .Unusable
+    }
+    .Defaults
+}
+
+priv fn from_folder(dir: str, config: str) -> str needs { std.sys.Fs } {
+    if std.path.OsPath.from_str(dir).is_absolute() { return dir.clone() }
+    let base = nl.paths.dirname(config).to_owned()
+    std.path.join(std.sys.Fs.resolve(base) ?? base, dir)
+}

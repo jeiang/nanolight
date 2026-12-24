@@ -1,0 +1,28 @@
+/// The apps of this system, and opening one.
+namespace nl.apps
+
+/// Listed for an empty query before anything was opened.
+pub fn starters() -> Vec<str> {
+    match std.os.target() {
+        .MacOs => ["Safari", "Notes", "Calendar", "System Settings", "Finder"]
+        .Windows => ["File Explorer", "Microsoft Edge", "Settings", "Notepad", "Calculator"]
+        _ => ["Files", "Firefox", "Terminal", "Settings", "Text Editor"]
+    }
+}
+
+/// Every app found, those in the folders `extra` too.
+pub fn all(home: str, extra: Vec<str>) -> Vec<nl.launchers.App> needs { nl.native.Os, std.sys.Fs, std.Log } {
+    let out = nl.scan.mac_apps(home, extra)
+    // As the Finder names them, in this Mac's language.
+    let names = nl.native.app_names([a.path.clone() for a in out])
+    if names.len() == out.len() {
+        for i in 0..out.len() {
+            let (name, reading) = names[i].clone()
+            if !name.is_empty() { out[i].name = name }
+            out[i].pinyin = reading
+        }
+    }
+    out
+}
+
+pub fn open(path: str) needs { nl.native.Os } { nl.native.open_path(path) }

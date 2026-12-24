@@ -36,8 +36,7 @@ pub fn Ink.style(i: Ink) -> ui.Style { ui.Style { font: ui.Font.sized(i.size, i.
 
 /// `text`, as wide as it is.
 pub fn say<Msg>(mut v: ui.View<Msg>, key: str, text: str, ink: Ink) {
-    let st = v.style(ink.style())
-    v.text(key, text, st)
+    v.text(key, text, v.style(ink.style()))
 }
 
 /// `text` on one line in the room left, ended with an ellipsis when it is cut.
@@ -77,8 +76,8 @@ pub fn cap<Msg>(mut v: ui.View<Msg>, key: str, legend: str, p: nl.palette.Palett
     let st = v.style(ui.Style {
         pad: ui.Insets.xy(5.0, 1.0),
         radius: 4.0,
-        bg: .Some(p.text.scale_alpha(0.06)),
-        border: .Some(p.text.scale_alpha(0.12)),
+        bg: .Some(p.soft(p.text, 0.06)),
+        border: .Some(p.soft(p.text, 0.12)),
         border_w: 1.0,
     })
     v.row(key, ui.Box { w: .Hug, min_w: 18.0, align: .Center, justify: .Center, style: st }) { mut v =>
@@ -93,7 +92,7 @@ pub fn section_head<Msg>(mut v: ui.View<Msg>, key: str, name: str, height: f32, 
 }
 
 pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, name: str, p: nl.palette.Palette) {
-    say(mut v, key, name, Ink { size: 11.5, face: ui.FACE_SEMIBOLD, color: p.sub.scale_alpha(0.85) })
+    say(mut v, key, name, Ink { size: 11.5, face: ui.FACE_SEMIBOLD, color: p.soft(p.sub, 0.85) })
 }
 
 /// What a footer's key does, and the key; the first is the screen's main act.
@@ -110,7 +109,7 @@ pub fn footer<Msg>(mut v: ui.View<Msg>, p: nl.palette.Palette, keys: Vec<FootKey
             let line = v.style(ui.Style { bg: .Some(p.hair) })
             if i > 0 { v.rect("line$i", ui.Box { w: fixed(1.0), h: fixed(14.0), style: line }) }
             let k: view FootKey = keys[i]
-            let color = if k.main { p.text.scale_alpha(0.85) } else { p.detail() }
+            let color = if k.main { p.soft(p.text, 0.85) } else { p.detail() }
             say(mut v, "what$i", k.what, Ink { size: 12.0, face: if k.main { ui.FACE_MEDIUM } else { 0u8 }, color })
             cap(mut v, "key$i", k.key, p)
         }
@@ -143,7 +142,7 @@ pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, size: f32,
         pad: ui.Insets.xy(size, 0.0),
         radius: 10.0,
         bg: .Some(if on { p.sel } else { p.tile.scale_alpha(0.5) }),
-        border: .Some(if on { p.text.scale_alpha(0.35) } else { p.rim }),
+        border: .Some(if on { p.soft(p.text, 0.35) } else { p.rim }),
         border_w: 1.0,
     })
     v.row(key, ui.Box { w: .Hug, h: fixed(CHIP_H), align: .Center, style: st }) { mut v =>

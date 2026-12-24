@@ -1,0 +1,225 @@
+/// Syncing settings (settings.blood) through a nanolight-server over the sync
+/// wire (sync_protocol.blood) to every machine on the same account. Off unless
+/// `[sync]` in config.toml names a server (`url`) and a file holding the
+/// account's token (`token_file`); nothing leaves the machine otherwise.
+///
+/// One request does it all: PUT this machine's record, and the server's
+/// answer is the two merged. It runs at launch, when the panel opens if the
+/// last one is five minutes old, and two seconds after a change.
+namespace nl.account
+
+const PULL_EVERY_S: i64 = 5 * 60
+const TIMEOUT_S: u64 = 15
+/// The longest token file read.
+pub const MAX_TOKEN_FILE: u64 = 4096
+/// Why the last sync failed at most, for the status line.
+const MAX_REASON: u64 = 96
+
+pub enum State {
+    /// No `[sync]` in config.toml.
+    Off
+    /// The token is read; no answer yet.
+    Pending
+    /// Last synced (unix seconds).
+    Synced(i64)
+    Failed(str)
+}
+
+/// The request out: whether it is this machine's first sync with the server,
+/// and the `at` it sent.
+@derive(Copy)
+struct Inflight { first: bool, sent_at: i64 }
+
+pub struct Account {
+    cfg: nl.config.Sync = nl.config.Sync {}
+    state: State = .Off
+    token: Option<str> = .None
+    last_pull: i64 = 0
+    inflight: Option<Inflight> = .None
+    /// Asked to sync while a request was out: synced once more when it
+    /// succeeds. A failure drops it (no retry; the next change or pull asks).
+    dirty: bool = false
+    /// Changed: synced once changes pause. The app keeps the time.
+    push: bool = false
+}
+
+/// Whether `[sync]` names a server and a token file that can be read; says
+/// what is wrong otherwise.
+pub fn Account.wants_token(mut a: Account) -> bool {
+    if a.cfg.url.is_empty() { return false }
+    if a.cfg.token_file.is_empty() {
+        a.failed("sync.token_file is not set")
+        return false
+    }
+    if base_url(a.cfg.url) is .None {
+        a.failed("sync.url must start with http:// or https://")
+        return false
+    }
+    true
+}
+
+/// The token file's text; the account can sync once it holds a token.
+pub fn Account.use_token(mut a: Account, text: str) {
+    let .Some(t) = token_of(text) else { return a.failed("token_file holds no token") }
+    a.token = .Some(t)
+    a.state = .Pending
+}
+
+pub fn Account.failed(mut a: Account, why: str) {
+    a.state = .Failed(nl.text.clip(why, MAX_REASON).to_owned())
+    a.dirty = false
+}
+
+/// "Sync: host, last synced 3 min ago", "Sync: error ...", or how to turn it on.
+pub fn Account.status(a: Account, now: i64) -> str {
+    match a.state {
+        .Off => "Sync: off (set [sync] in config.toml)"
+        .Pending => "Sync: ${host_of(a.cfg.url)}, syncing…"
+        .Synced(at) => "Sync: ${host_of(a.cfg.url)}, last synced ${nl.clock.ago(now - at)}"
+        .Failed(why) => "Sync: error $why"
+    }
+}
+
+/// When the panel opens: whether the last sync is old.
+pub fn Account.stale(a: Account, now: i64) -> bool { a.token is .Some(_) && now - a.last_pull > PULL_EVERY_S }
+
+/// This machine's settings changed.
+pub fn Account.changed(mut a: Account) { if a.token is .Some(_) { a.push = true } }
+
+/// The request that sends this machine's record, `here`; with one out
+/// already, none, and it is sent again once that one succeeds.
+pub fn Account.sync(mut a: Account, here: nl.settings.Settings, now: i64) -> Option<nl.fetch.Request> needs { nl.kv.Store } {
+    a.push = false
+    let .Some(token) = a.token.clone() else { return .None }
+    if a.inflight is .Some(_) {
+        a.dirty = true
+        return .None
+    }
+    a.last_pull = now
+    let .Some(body) = nl.settings.encode_within(here, nl.sync_protocol.MAX_BODY) else {
+        a.failed("the settings are too big")
+        return .None
+    }
+    let first = !same_server(nl.prefs.text(.AccountSynced) ?? "", a.cfg.url)
+    let headers: Vec<str> = [
+        "Authorization: ${nl.sync_protocol.BEARER_PREFIX}$token",
+        "Content-Type: ${nl.sync_protocol.CONTENT_TYPE}",
+    ]
+    if first { headers.push("${nl.sync_protocol.FIRST_HEADER}: ${nl.sync_protocol.FIRST_VALUE}") }
+    a.inflight = .Some(Inflight { first, sent_at: here.at })
+    let url = "${base_url(a.cfg.url) ?? ""}${nl.sync_protocol.PATH}"
+    .Some(nl.fetch.Request { url, method: .Put, headers, body, timeout_s: TIMEOUT_S })
+}
+
+/// The server's answer, with this machine's settings now, `here`: the two
+/// merged, to use from now on; none when it failed.
+pub fn Account.answered(
+    mut a: Account, r: nl.fetch.Reply, here: nl.settings.Settings, now: i64,
+) -> Option<nl.settings.Settings> needs { nl.kv.Store, std.Log } {
+    let .Some(out) = a.inflight else { return .None }
+    a.inflight = .None
+    if r.status != 200 {
+        a.failed(match r.status {
+            0 => if r.error.is_empty() { "unreachable" } else { r.error.clone() }
+            401 => "the server rejected the token"
+            n => "the server answered $n"
+        })
+        return .None
+    }
+    let .Some(theirs) = nl.settings.decode(r.body) else {
+        a.failed("the server's answer is not a record")
+        return .None
+    }
+    // Changed again while this was out: those choices are newer, and stay,
+    // even on a first sync.
+    let merged = nl.settings.merge(here, theirs, out.first && here.at == out.sent_at)
+    // Unkept, the next sync is sent as a first one again.
+    let _ = nl.prefs.set_text(.AccountSynced, a.cfg.url)
+    a.state = .Synced(now)
+    if !nl.settings.same(merged, theirs) { a.push = true }
+    .Some(merged)
+}
+
+/// `url` without a trailing slash, if it is an http(s) address.
+priv fn base_url(url: str) -> Option<str> {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
+    .Some(nl.text.trim_end(url, "/").to_owned())
+}
+
+priv fn same_server(a: str, b: str) -> bool { nl.text.trim_end(a, "/") == nl.text.trim_end(b, "/") }
+
+priv fn host_of(url: str) -> str {
+    let from = if (try url.find("://")).ok() is .Some(at) { at + 3 } else { 0 }
+    let rest = url[from..]
+    rest[..(try rest.find("/")).ok() ?? rest.len()].clone()
+}
+
+/// The token in a token file: its one line, trimmed. None for none, or for
+/// bytes that cannot go in a header.
+priv fn token_of(text: str) -> Option<str> {
+    let t = nl.text.trim(text, " \t\r\n")
+    if t.is_empty() { return .None }
+    for i in 0..t.len() {
+        if t.byte(i) < 0x21 || t.byte(i) > 0x7e { return .None }
+    }
+    .Some(t.to_owned())
+}
+
+priv fn record(hotkey: str, at: i64) -> nl.settings.Settings {
+    nl.settings.Settings { hotkey: hotkey.clone(), suggest: true, at }
+}
+
+priv fn signed_in(url: str) -> nl.account.Account {
+    let a = Account { cfg: nl.config.Sync { url: url.clone(), token_file: "/t" } }
+    a.use_token("  secret\n")
+    a
+}
+
+test "a token goes in a header, or nowhere" {
+    assert token_of(" abc-1 \r\n") == .Some("abc-1")
+    for bad in ["", "  \n", "two words", "a\nb", "é"] { assert token_of(bad) is .None }
+    let a = Account { cfg: nl.config.Sync { url: "ftp://x", token_file: "/t" } }
+    assert !a.wants_token() && a.status(0) == "Sync: error sync.url must start with http:// or https://"
+}
+
+test "a first sync takes the account's choices; a later one the newest" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        let a = signed_in("https://sync.example.com/")
+        let req = a.sync(record("cmd_space", 10), 100) ?? nl.fetch.Request { url: "", timeout_s: 0 }
+        assert req.url == "https://sync.example.com/v1/sync" && req.headers.len() == 3
+        assert req.headers[0] == "Authorization: Bearer secret"
+        // Asked again while one is out: only once more, after it.
+        assert a.sync(record("cmd_space", 10), 101) is .None && a.dirty
+        let theirs = nl.settings.encode(record("opt_space", 5))
+        let merged = a.answered(nl.fetch.Reply { status: 200, body: theirs.clone() }, record("cmd_space", 10), 102)
+        assert merged is .Some(m) && m.hotkey == "opt_space"
+        assert a.status(102 + 180) == "Sync: sync.example.com, last synced 3 min ago"
+        // Not a first one now: this machine's newer choice wins, and is sent.
+        let again = a.sync(record("ctrl_space", 20), 200) ?? nl.fetch.Request { url: "", timeout_s: 0 }
+        assert again.headers.len() == 2
+        let kept = a.answered(nl.fetch.Reply { status: 200, body: theirs }, record("ctrl_space", 20), 201)
+        assert kept is .Some(m) && m.hotkey == "ctrl_space" && a.push
+    }
+}
+
+test "a choice made while a first sync is out stays" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        let a = signed_in("http://s")
+        assert a.sync(record("cmd_space", 10), 100) is .Some(_)
+        let theirs = nl.settings.encode(record("opt_space", 5))
+        let merged = a.answered(nl.fetch.Reply { status: 200, body: theirs }, record("ctrl_space", 11), 102)
+        assert merged is .Some(m) && m.hotkey == "ctrl_space"
+    }
+}
+
+test "what went wrong is said, and nothing is taken" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        let a = signed_in("http://s")
+        for (status, body, said) in [(0u64, "", "unreachable"), (401u64, "", "the server rejected the token"), (500u64, "", "the server answered 500"), (200u64, "<html>", "the server's answer is not a record")] {
+            assert a.sync(record("cmd_space", 10), 100) is .Some(_)
+            assert a.answered(nl.fetch.Reply { status, body: body.clone() }, record("cmd_space", 10), 101) is .None
+            assert a.status(0) == "Sync: error $said"
+        }
+        assert !nl.prefs.has(.AccountSynced)
+    }
+}

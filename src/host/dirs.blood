@@ -1,0 +1,70 @@
+/// Where Nanolight keeps its files on each system, and where a config may be.
+namespace nl.dirs
+
+const APP_NAME: str = "Nanolight"
+
+/// An environment variable; an empty one counts as unset.
+priv fn env(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(name)?
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// The home folder, or "" when unknown.
+pub fn home() -> str needs { std.sys.Env } {
+    env(if nl.platform.windows() { "USERPROFILE" } else { "HOME" }) ?? ""
+}
+
+/// Nanolight's data folder: config.toml, the clipboard, script commands, the
+/// rates. None without a home folder.
+pub fn data() -> Option<str> needs { std.sys.Env } {
+    app_folder(Place { mac: "Library/Application Support", xdg: "XDG_DATA_HOME", linux: ".local/share", windows: "APPDATA" })
+}
+
+/// Its cache folder: an update waiting.
+pub fn cache() -> Option<str> needs { std.sys.Env } {
+    app_folder(Place { mac: "Library/Caches", xdg: "XDG_CACHE_HOME", linux: ".cache", windows: "LOCALAPPDATA" })
+}
+
+/// A kind of folder on each system: under the home folder, or as the
+/// environment variables `xdg` and `windows` say.
+priv struct Place { mac: str, xdg: str, linux: str, windows: str }
+
+priv fn app_folder(p: Place) -> Option<str> needs { std.sys.Env } {
+    let set = match std.os.target() {
+        .MacOs => Option<str>.None
+        .Windows => env(p.windows)
+        _ => env(p.xdg)
+    }
+    if set is .Some(base) { return .Some(std.path.join(base, APP_NAME)) }
+    let h = home()
+    if h.is_empty() { return .None }
+    .Some(std.path.join(std.path.join(h, if nl.platform.mac() { p.mac } else { p.linux }), APP_NAME))
+}
+
+/// `XDG_CONFIG_HOME`, else `~/.config`; none without either.
+pub fn config_home() -> Option<str> needs { std.sys.Env } {
+    if env("XDG_CONFIG_HOME") is .Some(x) { return .Some(x) }
+    let h = home()
+    if h.is_empty() { .None } else { .Some(std.path.join(h, ".config")) }
+}
+
+/// Where a config may live, the first there is wins: `NANOLIGHT_CONFIG`, the
+/// data folder, the XDG config folder (home-manager's `xdg.configFile`), then
+/// `/etc/nanolight` (the NixOS and nix-darwin modules).
+pub fn config_candidates() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("NANOLIGHT_CONFIG") is .Some(p) { out.push(p) }
+    if data() is .Some(d) { out.push(std.path.join(d, "config.toml")) }
+    if config_home() is .Some(c) { out.push(std.path.join(c, "nanolight/config.toml")) }
+    out.push("/etc/nanolight/config.toml")
+    out
+}
+
+/// What stands at `path`, a link followed.
+pub fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    (try stat(path)).ok() is .Some(s) && s.kind == .Dir
+}

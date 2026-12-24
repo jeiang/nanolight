@@ -83,8 +83,7 @@ pub enum Ask {
     Files(str)
     Rates
     CopyText(str)
-    /// A system command's program.
-    Command(Vec<str>)
+    Command(nl.commands.Command)
     Run(nl.script_screen.Program)
     StopScript
     /// A clipboard entry written, and pasted where that can be done.

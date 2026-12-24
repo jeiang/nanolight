@@ -1,0 +1,51 @@
+/// When the currency rates are fetched: the first time a conversion asks and
+/// none are in hand, or they are a day old.
+namespace nl.rates_feed
+
+/// Asked in turn: the second when the first brings nothing.
+pub const URLS: [str; 2] = [
+    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json",
+    "https://latest.currency-api.pages.dev/v1/currencies/usd.min.json",
+]
+/// Rates are fetched at most this often (seconds) once they are in hand.
+const MAX_AGE: i64 = 24 * 3600
+/// A failed fetch is tried again after this long (seconds).
+const RETRY_AFTER: i64 = 600
+
+pub fn request(which: u64) -> nl.fetch.Request {
+    nl.fetch.Request { url: URLS[which].clone(), headers: ["Accept: application/json"], timeout_s: 10 }
+}
+
+/// Unix seconds; 0 for never.
+@derive(Copy)
+pub struct Feed {
+    /// When the rates in hand were fetched, if any are.
+    fetched: i64 = 0
+    /// When a fetch last began.
+    tried: i64 = 0
+    busy: bool = false
+}
+
+/// Whether a fetch should begin now: none is out, and the rates are missing
+/// or a day old; after a try, not for `RETRY_AFTER`.
+pub fn Feed.due(f: Feed, in_hand: bool, now: i64) -> bool {
+    if f.busy || (f.tried != 0 && now - f.tried < RETRY_AFTER) { return false }
+    !in_hand || now - f.fetched >= MAX_AGE
+}
+
+pub fn Feed.begin(mut f: Feed, now: i64) {
+    f.busy = true
+    f.tried = now
+}
+
+test "rates are fetched when missing or a day old, and not again right after a try" {
+    let now: i64 = 1_000_000
+    let f = Feed {}
+    assert f.due(false, now)
+    f.begin(now)
+    assert !f.due(false, now + RETRY_AFTER)
+    f.busy = false
+    assert !f.due(false, now + RETRY_AFTER - 1) && f.due(false, now + RETRY_AFTER)
+    f.fetched = now
+    assert !f.due(true, now + MAX_AGE - 1) && f.due(true, now + MAX_AGE)
+}

@@ -1,0 +1,273 @@
+/// Updates from GitHub's releases. Some seconds after launch, then every few
+/// hours, the latest release's `manifest.json` is read (nl.release). When it
+/// names a newer version its archive is downloaded into the app's cache,
+/// checked against its sha256 and unpacked. On a Mac it is kept only if its
+/// signature holds and is the running app's own team's; elsewhere only if the
+/// program runs and says it is that version. The panel then offers to restart
+/// into it, and the app does so by itself once the panel has been away a while.
+///
+/// Only a copy that can replace itself takes part: on a Mac a bundle not on a
+/// disk image nor translocated, elsewhere a program in a folder it can write.
+namespace nl.update
+
+/// Where the releases are read from instead: the update test's server.
+const FEED_ENV: str = "NANOLIGHT_UPDATE_FEED"
+/// Set in the copy an update restarted into, by this build's updater and by
+/// the ones before it.
+pub const RESTARTED_ENV: str = "NANOUI_RESTORE"
+const MANIFEST_MAX_S: u64 = 30
+const ARCHIVE_MAX_S: u64 = 900
+const ARCHIVE_MAX_BYTES: u64 = 1 << 30
+
+/// The copy that runs, which an update takes the place of.
+pub struct Copy {
+    /// The bundle, or the program.
+    path: str
+    /// The app's cache folder.
+    cache: str
+    feed: str
+}
+
+/// A newer version, unpacked and checked.
+pub struct Staged { version: str, path: str }
+
+/// The archive of this system's build in each release.
+pub fn asset() -> str {
+    match std.os.target() {
+        .MacOs => "nanolight-macos-arm64.zip"
+        .Windows => "nanolight-windows-x86_64.zip"
+        _ => if std.os.host_cpu() == .Aarch64 { "nanolight-linux-aarch64.tar.gz" } else { "nanolight-linux-x86_64.tar.gz" }
+    }
+}
+
+/// The running copy, if it can be replaced.
+pub fn detect() -> Option<Copy> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !nl.platform.updater() || !nl.release.valid_version(nl.build.VERSION) { return .None }
+    let .Some(program) = (try std.sys.Process.self_path()).ok() else { return .None }
+    let path = program.clone()
+    if nl.platform.mac() {
+        // Nanolight.app/Contents/MacOS/nanolight
+        path = nl.paths.dirname(nl.paths.dirname(nl.paths.dirname(program))).to_owned()
+        if !replaceable(path) { return .None }
+    } else {
+        if !writable(nl.paths.dirname(program)) { return .None }
+        clear_aside(program)
+    }
+    let cache = nl.dirs.cache()?
+    let feed = std.sys.Env.var(FEED_ENV) ?? "https://github.com/${nl.release.REPO}/releases/latest/download"
+    .Some(Copy { path, cache, feed: nl.text.trim_end(feed, "/").to_owned() })
+}
+
+/// An app, not on a disk image, not run from the copy Gatekeeper translocated.
+priv fn replaceable(bundle: str) -> bool {
+    bundle.ends_with(".app") && !bundle.starts_with("/Volumes/") && !bundle.contains("/AppTranslocation/")
+}
+
+priv fn writable(folder: str) -> bool needs { std.sys.Fs } {
+    let probe = std.path.join(folder, ".nanolight-update-probe")
+    if (try std.sys.Fs.write_atomic(probe, [])).ok() is .None { return false }
+    std.sys.Fs.remove(probe) ?? ()
+    true
+}
+
+/// Deletes what an install on Windows moved aside.
+priv fn clear_aside(program: str) needs { std.sys.Fs } {
+    let folder = nl.paths.dirname(program).to_owned()
+    let aside = "${nl.paths.basename(program)}.old-"
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(aside) { std.sys.Fs.remove(std.path.join(folder, e.name)) ?? () }
+    }
+}
+
+/// Why there is no update: there is none, or getting it failed.
+@derive(Eq, Show)
+pub enum NoUpdate { Current, Failed(str) }
+
+/// Finds, downloads and checks a version past `baseline`. Takes as long as
+/// that takes: not for the main thread.
+pub fn fetch(copy: Copy, baseline: str) -> Staged needs { std.sys.Fs, std.sys.Process } fails { NoUpdate } {
+    let manifest = said("curl", ["-fsSL", "--max-time", "$MANIFEST_MAX_S", "${copy.feed}/manifest.json"])?
+    let name = asset()
+    let .Some(release) = nl.release.parse_manifest(manifest, name) else { fail .Failed("the manifest is not one") }
+    if !nl.release.newer(release.version, baseline) { fail .Current }
+    let dir = std.path.join(std.path.join(copy.cache, "updates"), release.version)
+    std.sys.Fs.remove_tree(dir) ?? ()
+    // What failed a check isn't kept.
+    errdefer { std.sys.Fs.remove_tree(dir) ?? () }
+    let unpacked = std.path.join(dir, "unpacked")
+    if (try std.sys.Fs.make_dir_all(unpacked)).ok() is .None { fail .Failed("no room in the cache folder") }
+    let archive = std.path.join(dir, name)
+    // From the release of that version, not "latest": it can't change underfoot.
+    let from = if copy.feed.starts_with("https://github.com/") {
+        "https://github.com/${nl.release.REPO}/releases/download/v${release.version}/$name"
+    } else {
+        "${copy.feed}/$name"
+    }
+    let _ = said("curl", ["-fsSL", "--max-time", "$ARCHIVE_MAX_S", "-o", archive.clone(), from])?
+    let .Some(bytes) = (try std.sys.Fs.read_regular_bounded(archive, ARCHIVE_MAX_BYTES)).ok() else {
+        fail .Failed("the download is gone")
+    }
+    if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != std.text.ascii_lower_str(release.sha256) { fail .Failed("the checksum is wrong") }
+    let staged = if nl.platform.mac() { unpack_bundle(copy, archive, unpacked)? } else { unpack_program(copy, archive, unpacked)? }
+    std.sys.Fs.remove(archive) ?? ()
+    if version_of(staged)? != release.version { fail .Failed("it is another version") }
+    Staged { version: release.version, path: staged }
+}
+
+priv fn unpack_bundle(copy: Copy, archive: str, to: str) -> str needs { std.sys.Process } fails { NoUpdate } {
+    let _ = said("ditto", ["-x", "-k", archive.clone(), to.clone()])?
+    let staged = std.path.join(to, nl.paths.basename(copy.path).to_owned())
+    let _ = said("codesign", ["--verify", "--deep", "--strict", staged.clone()])?
+    let ours = team(copy.path)?
+    if team(staged)? != ours { fail .Failed("another team signed it") }
+    staged
+}
+
+priv fn unpack_program(copy: Copy, archive: str, to: str) -> str needs { std.sys.Fs, std.sys.Process } fails { NoUpdate } {
+    let _ = said("tar", ["-xf", archive.clone(), "-C", to.clone()])?
+    let name = nl.paths.basename(copy.path)
+    // Archives nest the program in a folder of their own.
+    let folders: Vec<str> = [to.clone()]
+    let i: u64 = 0
+    while i < folders.len() {
+        let folder = folders[i].clone()
+        i += 1
+        for e in std.sys.Fs.list(folder) ?? [] {
+            let path = std.path.join(folder, e.name)
+            if e.kind == .File && e.name == name { return path }
+            if e.kind == .Dir { folders.push(path) }
+        }
+    }
+    fail .Failed("the program is not in it")
+}
+
+/// The version the bundle, or the program, at `path` says it is.
+priv fn version_of(path: str) -> str needs { std.sys.Process } fails { NoUpdate } {
+    if nl.platform.mac() {
+        let plist = "$path/Contents/Info.plist"
+        return nl.text.trim(said("plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", plist])?, " \n").to_owned()
+    }
+    let line = said(path, ["--version"])?
+    let said = nl.text.trim(line, " \r\n")
+    said[(if (try said.rfind(" ")).ok() is .Some(at) { at + 1 } else { 0 })..].clone()
+}
+
+/// The team that signed the bundle at `path`.
+priv fn team(path: str) -> str needs { std.sys.Process } fails { NoUpdate } {
+    let out = ran("codesign", ["-dv", "--verbose=2", path.clone()])?
+    team_in(out.stderr) ?? fail .Failed("it is not signed by a team")
+}
+
+/// The team in `codesign -dv`'s report; none when it was signed ad hoc.
+priv fn team_in(report: str) -> Option<str> {
+    for line in report.split("\n") {
+        if !line.starts_with("TeamIdentifier=") { continue }
+        let team = nl.text.trim(line["TeamIdentifier=".len()..], " \r").to_owned()
+        return if team.is_empty() || team == "not set" { .None } else { .Some(team) }
+    }
+    .None
+}
+
+/// The tools every system has, at their own paths: no `PATH` decides.
+priv fn tool(name: str) -> str {
+    if name.contains("/") || name.contains("\\") { return name.clone() }
+    if nl.platform.windows() { "C:\\Windows\\System32\\$name.exe" } else { "/usr/bin/$name" }
+}
+
+priv fn ran(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { NoUpdate } {
+    try {
+        std.sys.Process.run(std.sys.Command {
+            program: tool(program), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Capture
+            timeout_ns: (ARCHIVE_MAX_S + 60) * 1_000_000_000
+        })?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail .Failed("$program: ${kind.message()}") }
+        std.sys.Nonzero { .. } => { fail .Failed("$program failed") }
+    }
+}
+
+priv fn said(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { NoUpdate } { ran(program, args)?.stdout }
+
+// ----- installing -----
+
+/// Puts the staged copy where the running one is; what was unpacked goes.
+/// False when it could not, and the running one is as it was.
+pub fn install(copy: Copy, staged: Staged) -> bool needs { std.sys.Fs, std.sys.Process, std.Log } {
+    let seed = std.sys.Process.pid()
+    let folder = nl.paths.dirname(copy.path)
+    let name = nl.paths.basename(copy.path)
+    // Hidden beside a bundle; Windows deletes what it moved aside by its name.
+    let fresh = if nl.platform.mac() { "$folder/.$name.new-$seed" } else { "${copy.path}.new-$seed" }
+    let old = if nl.platform.mac() { "$folder/.$name.old-$seed" } else { "${copy.path}.old-$seed" }
+    std.sys.Fs.remove_tree(fresh) ?? ()
+    let copied = if nl.platform.mac() {
+        // Keeps the signature, and works across volumes.
+        (try said("ditto", [staged.path.clone(), fresh.clone()])).ok() is .Some(_)
+    } else {
+        (try std.sys.Fs.copy_file(staged.path, fresh)).ok() is .Some(_)
+    }
+    let put = copied && (try swap(copy.path, fresh, old)).ok() is .Some(_)
+    std.sys.Fs.remove_tree(fresh) ?? ()
+    // A running program's file can't go on Windows: the next start deletes it.
+    std.sys.Fs.remove_tree(old) ?? ()
+    if !put {
+        std.Log.warn("the update could not be put in ${copy.path}")
+        return false
+    }
+    std.sys.Fs.remove_tree(std.path.join(copy.cache, "updates")) ?? ()
+    true
+}
+
+/// Two renames, the old one back if the second fails.
+priv fn swap(path: str, fresh: str, old: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(path, old)?
+    errdefer { std.sys.Fs.rename(old, path) ?? () }
+    std.sys.Fs.rename(fresh, path)?
+}
+
+/// Opens the copy once this process is gone, in the background.
+pub fn relaunch(copy: Copy) needs { std.sys.Process, std.Log } {
+    let (program, args): (str, Vec<str>) = if nl.platform.mac() {
+        let wait = "while /bin/kill -0 \"$$0\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -g \"$$1\""
+        ("/bin/sh", ["-c", wait, "${std.sys.Process.pid()}", copy.path.clone()])
+    } else {
+        (copy.path.clone(), [])
+    }
+    let cmd = std.sys.Command { program, args, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }
+    try {
+        match move std.sys.spawn_io(cmd, how)?.detach() {
+            .Ok(_) => {}
+            .Err(kept) => {
+                let std.sys.IoDetachError { child, .. } = move kept
+                child.abort()
+            }
+        }
+    } catch {
+        e => { std.Log.warn("the update could not be started: ${e.kind.message()}") }
+    }
+}
+
+test "codesign's team; an ad hoc signature has none" {
+    assert team_in("Executable=/A.app/Contents/MacOS/a\nIdentifier=com.a\nTeamIdentifier=ABCDE12345\n") == .Some("ABCDE12345")
+    assert team_in("Signature=adhoc\nTeamIdentifier=not set\n") is .None && team_in("") is .None
+}
+
+test "a bundle on a disk image, or a program that isn't one, is not replaced" {
+    assert replaceable("/Applications/Nanolight.app") && !replaceable("/Volumes/x/Nanolight.app")
+    assert !replaceable("/private/var/folders/x/AppTranslocation/y/d/Nanolight.app") && !replaceable("/Users/me/out")
+}
+
+test "the staged copy takes the installed one's place, and a failed swap leaves it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.write("/a/app", std.bytes.of_str("old"))?
+        assert (try swap("/a/app", "/a/none", "/a/aside")).ok() is .None
+        assert std.sys.Fs.read_text("/a/app")? == "old"
+        std.sys.Fs.write("/a/fresh", std.bytes.of_str("new"))?
+        swap("/a/app", "/a/fresh", "/a/aside")?
+        assert std.sys.Fs.read_text("/a/app")? == "new"
+    }
+}

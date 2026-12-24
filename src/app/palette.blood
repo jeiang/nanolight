@@ -5,13 +5,27 @@ namespace nl.palette
 
 pub struct Palette {
     dark: bool
+    /// Over the Mac's glass, which shows through; a PC's window has nothing
+    /// behind it.
+    glass: bool
     text: ui.Color
     sub: ui.Color
-    hair: ui.Color
-    sel: ui.Color
-    rim: ui.Color
-    tile: ui.Color
-    fill: ui.Color
+    hair: ui.Color = ui.Color.clear()
+    sel: ui.Color = ui.Color.clear()
+    rim: ui.Color = ui.Color.clear()
+    tile: ui.Color = ui.Color.clear()
+    fill: ui.Color = ui.Color.clear()
+}
+
+/// `c` at `alpha` as it is meant to look, laid straight over the panel. ui
+/// blends light, not sRGB values: a sheer white would come out far brighter
+/// than meant, and over glass, whose layers the system blends in sRGB, pure
+/// white.
+pub fn Palette.soft(p: Palette, c: ui.Color, alpha: f32) -> ui.Color {
+    if !p.glass { return ui.Color.over_srgb(p.fill, c, alpha) }
+    // The light of the color's share, which the system then adds as it is.
+    let part = ui.Color.over_srgb(hex(BLACK), c, alpha)
+    ui.Color { r: part.r / alpha, g: part.g / alpha, b: part.b / alpha, a: alpha }
 }
 
 /// On, done: a switch, a copy, a free key.
@@ -21,12 +35,12 @@ pub fn Palette.warn(p: Palette) -> ui.Color { hex(if p.dark { 0xe0a33a } else { 
 pub fn Palette.bad(p: Palette) -> ui.Color { hex(if p.dark { 0xff6961 } else { 0xc62828 }) }
 
 /// A row's name, but for the letters the query matched.
-pub fn Palette.name(p: Palette) -> ui.Color { p.text.scale_alpha(0.82) }
+pub fn Palette.name(p: Palette) -> ui.Color { p.soft(p.text, 0.82) }
 /// What a row is, and the footer's own words.
-pub fn Palette.detail(p: Palette) -> ui.Color { p.sub.scale_alpha(0.8) }
+pub fn Palette.detail(p: Palette) -> ui.Color { p.soft(p.sub, 0.8) }
 /// A row's ⌘1…⌘9.
-pub fn Palette.hint(p: Palette) -> ui.Color { p.sub.scale_alpha(0.5) }
-pub fn Palette.placeholder(p: Palette) -> ui.Color { p.sub.scale_alpha(0.75) }
+pub fn Palette.hint(p: Palette) -> ui.Color { p.soft(p.sub, 0.5) }
+pub fn Palette.placeholder(p: Palette) -> ui.Color { p.soft(p.sub, 0.75) }
 
 /// The panel's tint, chosen in Settings and kept by its name.
 @derive(Copy, Eq, Show)
@@ -108,56 +122,41 @@ pub fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 const WHITE: u32 = 0xffffff
 const BLACK: u32 = 0x000000
 
-/// Over the Mac's glass the fill is sheer; a PC's window has nothing behind it.
+/// How strong each sheer color is over the panel.
+@derive(Copy)
+struct Strength { hair: f32, sel: f32, rim: f32, tile: f32 }
+
 pub fn of(dark: bool, theme: Theme) -> Palette {
     let glass = nl.platform.mac()
-    let base = grey(dark, glass)
-    let .Some(h) = theme.hue(dark) else { return base }
-    if dark {
-        return Palette {
-            sub: base.sub.mix_srgb(h, 0.25),
-            hair: h.scale_alpha(0.22),
-            sel: h.scale_alpha(0.3),
-            rim: h.scale_alpha(0.2),
-            tile: h.scale_alpha(0.16),
-            fill: if glass { hex(0x141414).mix_srgb(h, 0.18).scale_alpha(0.72) } else { hex(0x161616).mix_srgb(h, 0.14) },
-            ..base
+    let sub = hex(if dark { 0xb5b5b5 } else { 0x6f6f6f })
+    let p = Palette { dark, glass, text: hex(if dark { 0xeeeeee } else { 0x292929 }), sub }
+    let ink = hex(if dark { WHITE } else { BLACK })
+    let how = if dark {
+        Strength { hair: 0.12, sel: 0.16, rim: 0.1, tile: 0.09 }
+    } else {
+        Strength { hair: 0.09, sel: 0.08, rim: 0.05, tile: 0.05 }
+    }
+    // Under all of it: sheer over glass, the window's own on a PC.
+    let (base, sheer): (ui.Color, f32) = if dark { (hex(0x1a1a1a), 0.5) } else { (hex(WHITE), 0.45) }
+    let solid = hex(if dark { 0x1b1b1c } else { 0xf9f9fa })
+    if theme.hue(dark) is .Some(h) {
+        ink = h
+        p.sub = sub.mix_srgb(h, if dark { 0.25 } else { 0.2 })
+        how = if dark {
+            Strength { hair: 0.22, sel: 0.3, rim: 0.2, tile: 0.16 }
+        } else {
+            Strength { hair: 0.18, sel: 0.18, rim: 0.14, tile: 0.12 }
         }
+        base = if dark { hex(0x141414).mix_srgb(h, 0.18) } else { hex(WHITE).mix_srgb(h, 0.1) }
+        sheer = if dark { 0.72 } else { 0.7 }
+        solid = if dark { hex(0x161616).mix_srgb(h, 0.14) } else { hex(0xfafafa).mix_srgb(h, 0.08) }
     }
-    Palette {
-        sub: base.sub.mix_srgb(h, 0.2),
-        hair: h.scale_alpha(0.18),
-        sel: h.scale_alpha(0.18),
-        rim: h.scale_alpha(0.14),
-        tile: h.scale_alpha(0.12),
-        fill: if glass { hex(WHITE).mix_srgb(h, 0.1).scale_alpha(0.7) } else { hex(0xfafafa).mix_srgb(h, 0.08) },
-        ..base
-    }
-}
-
-priv fn grey(dark: bool, glass: bool) -> Palette {
-    if dark {
-        return Palette {
-            dark,
-            text: hex(0xeeeeee),
-            sub: hex(0xb5b5b5),
-            hair: hex(WHITE).scale_alpha(0.12),
-            sel: hex(WHITE).scale_alpha(0.16),
-            rim: hex(WHITE).scale_alpha(0.1),
-            tile: hex(WHITE).scale_alpha(0.09),
-            fill: if glass { hex(0x1a1a1a).scale_alpha(0.5) } else { hex(0x1b1b1c) },
-        }
-    }
-    Palette {
-        dark,
-        text: hex(0x292929),
-        sub: hex(0x6f6f6f),
-        hair: hex(BLACK).scale_alpha(0.09),
-        sel: hex(BLACK).scale_alpha(0.08),
-        rim: hex(BLACK).scale_alpha(0.05),
-        tile: hex(BLACK).scale_alpha(0.05),
-        fill: if glass { hex(WHITE).scale_alpha(0.45) } else { hex(0xf9f9fa) },
-    }
+    p.fill = if glass { p.soft(base, sheer) } else { solid }
+    p.hair = p.soft(ink, how.hair)
+    p.sel = p.soft(ink, how.sel)
+    p.rim = p.soft(ink, how.rim)
+    p.tile = p.soft(ink, how.tile)
+    p
 }
 
 test "a theme is kept by name, and steps round" {

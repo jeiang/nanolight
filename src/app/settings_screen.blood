@@ -129,7 +129,7 @@ pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.
             match row {
                 // ←/→ step through the four; Return records one's own.
                 .Chips => if nl.keys.any_key() { record(mut p, !p.settings.recording()) } else { pick(mut p, p.choice.step(false)) }
-                .Switch(t) => p.turn(t, !p.switches.get(t), true)
+                .Switch(t) => p.turn(t, !p.switches.get(t), .Here)
                 .Button(b) => press(mut p, b)
                 .Themes => tint(mut p, p.theme.step(false))
                 _ => {}
@@ -143,7 +143,7 @@ pub fn key(mut p: nl.panel.Panel, k: nl.panel.Key) needs { nl.kv.Store, std.sys.
 pub fn pick(mut p: nl.panel.Panel, c: nl.keys.Choice) needs { nl.kv.Store, std.Log } {
     record(mut p, false)
     if c.preset() is .None { p.settings.custom = .Some(c) }
-    p.use_key(c, true)
+    p.use_key(c, .Here)
 }
 
 pub fn tint(mut p: nl.panel.Panel, t: nl.palette.Theme) needs { nl.kv.Store, std.Log } {
@@ -229,7 +229,7 @@ priv fn themes(p: nl.panel.Panel, c: nl.palette.Palette, on: bool, mut v: ui.Vie
             let ring = v.style(ui.Style {
                 corners: .Circle,
                 border_w: 1.0,
-                border: .Some(if t == p.theme { c.text.scale_alpha(0.7) } else { ui.Color.clear() }),
+                border: .Some(if t == p.theme { c.soft(c.text, 0.7) } else { ui.Color.clear() }),
             })
             let dot = v.style(ui.Style { corners: .Circle, bg: .Some(t.hue(c.dark) ?? c.sub) })
             v.row_ix(i, ui.Box { w: nl.chrome.fixed(20.0), h: nl.chrome.fixed(20.0), align: .Center, justify: .Center, style: ring }) { mut v =>

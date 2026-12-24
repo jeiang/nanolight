@@ -1,0 +1,77 @@
+/// The kept values where there are no NSUserDefaults (Linux, Windows): one
+/// JSON object of strings, `kv.json` in the data folder, written whole at each
+/// change.
+namespace nl.kv_file
+
+const MAX_BYTES: u64 = 16 << 20
+
+/// The values the file at `path` holds. One that is damaged is left as it is
+/// until the next change, and nothing is read from it.
+pub fn read(path: str) -> Map<str, str> needs { std.sys.Fs, std.Log } {
+    let out: Map<str, str> = Map.new()
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_BYTES)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return out }
+        e => {
+            std.Log.warn("$path: ${e.kind.message()}")
+            return out
+        }
+    }
+    try { std.json.decode_bytes<Map<str, str>>(bytes.view_of())? } catch {
+        std.json.Bad { .. } => {
+            std.Log.warn("$path is damaged; starting without it")
+            out
+        }
+    }
+}
+
+/// False when the change could not be written: the file has the old values.
+priv fn write(path: str, values: Map<str, str>) -> bool needs { std.sys.Fs, std.Log } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(values)).view_of())?
+        true
+    } catch {
+        e => {
+            std.Log.warn("$path could not be written: ${e.kind.message()}")
+            false
+        }
+    }
+}
+
+priv fn open(path: str) -> Shared<Mutex<Map<str, str>>> needs { std.sys.Fs, std.Log } {
+    Shared.new_mutex<Map<str, str>>(read(path))
+}
+
+pub layer nl.kv.Store.File(path: str): nl.kv.Store needs { std.sys.Fs, std.Log } {
+    let state: Shared<Mutex<Map<str, str>>> = open(path)
+    fn get(key: str) -> Option<str> { state.with_mutex { m => m.lookup(key) } }
+    fn set(key: str, value: str) -> bool {
+        state.with_mutex { m =>
+            m.insert(key.clone(), value.clone())
+            write(path, m)
+        }
+    }
+    fn remove(key: str) {
+        state.with_mutex { m =>
+            if m.remove(key) is .Some(_) { let _ = write(path, m) }
+        }
+    }
+}
+
+test "what the app keeps is there at the next launch, and a damaged file starts empty" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        provide { nl.kv.Store.File("/d/kv.json") } {
+            assert nl.kv.Store.get("a") is .None
+            assert nl.kv.Store.set("a", "1\n\"é") && nl.kv.Store.set("b", "2")
+            nl.kv.Store.remove("b")
+        }
+        provide { nl.kv.Store.File("/d/kv.json") } {
+            assert nl.kv.Store.get("a") == .Some("1\n\"é") && nl.kv.Store.get("b") is .None
+        }
+        std.sys.Fs.write("/d/kv.json", std.bytes.of_str("{\"a\":"))?
+        provide { nl.kv.Store.File("/d/kv.json") } { assert nl.kv.Store.get("a") is .None }
+        // As the Zig build wrote it.
+        std.sys.Fs.write("/d/kv.json", std.bytes.of_str("{\n \"theme\": \"ocean\"\n}"))?
+        provide { nl.kv.Store.File("/d/kv.json") } { assert nl.kv.Store.get("theme") == .Some("ocean") }
+    }
+}

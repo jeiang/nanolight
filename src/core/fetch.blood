@@ -1,0 +1,23 @@
+/// One HTTP exchange, as the app asks for it and hears of it. The system does
+/// it (its own TLS and proxies): src/app's native part.
+namespace nl.fetch
+
+@derive(Copy, Eq)
+pub enum Method { Get, Put }
+
+pub struct Request {
+    url: str
+    method: Method = .Get
+    /// "Name: value" each.
+    headers: Vec<str> = []
+    body: str = ""
+    /// Seconds without a byte before it gives up.
+    timeout_s: u64
+}
+
+pub struct Reply {
+    /// 0 when no answer came: `error` says why.
+    status: u64 = 0
+    body: str = ""
+    error: str = ""
+}

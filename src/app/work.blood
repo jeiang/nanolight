@@ -1,0 +1,202 @@
+/// What takes time, off the main thread: a lane for each kind of it, whose
+/// jobs run one after another, and the results handed back to the main
+/// thread, which each wakes.
+namespace nl.work
+
+@derive(Copy, Eq)
+pub enum Lane { Suggest, Files, Web, Update, Script, Command }
+
+pub const LANES: [Lane; 6] = [.Suggest, .Files, .Web, .Update, .Script, .Command]
+
+pub enum Job {
+    /// Google's completions of the words.
+    Suggest(str)
+    /// Files for the words, or a typed path's completions.
+    Files(nl.file_search.Query)
+    Rates
+    Sync(nl.fetch.Request)
+    Update { copy: nl.update.Copy, baseline: str }
+    /// A program, its output told as it comes. `run` names this run of the
+    /// lane: a later one ends it.
+    Run { program: nl.script_screen.Program, run: u64, stdout: bool }
+}
+
+pub enum Done {
+    Suggest { words: str, said: Option<Vec<str>> }
+    Files { words: str, found: Option<nl.files.List> }
+    /// The table's text, or none could be had.
+    Rates(Option<str>)
+    Sync(nl.fetch.Reply)
+    Update(Option<nl.update.Staged>)
+    Printed { lane: Lane, run: u64, text: str }
+    /// None: it could not be started.
+    Ended { lane: Lane, run: u64, how: Option<std.sys.Exit> }
+}
+
+pub shareable service Work {
+    fn ask(lane: Lane, job: Job);
+    /// The lane's next job, waited for.
+    fn next(lane: Lane) -> Option<Job>;
+    fn tell(done: Done);
+    fn told() -> Option<Done>;
+    /// Ends the lane's program that runs, if it is before `run`.
+    fn supersede(lane: Lane, run: u64);
+    fn superseded(lane: Lane, run: u64) -> bool;
+}
+
+/// Headless: nothing asked for ever comes.
+pub layer Work.None: Work {
+    fn ask(lane: Lane, job: Job) {}
+    fn next(lane: Lane) -> Option<Job> { .None }
+    fn tell(done: Done) {}
+    fn told() -> Option<Done> { .None }
+    fn supersede(lane: Lane, run: u64) {}
+    fn superseded(lane: Lane, run: u64) -> bool { true }
+}
+
+priv fn jobs() -> std.sync.Channel<Job> { std.sync.Channel.unbounded<Job>() }
+priv fn end_jobs(move c: std.sync.Channel<Job>) { let _ = std.sync.Channel.into_vec(move c) }
+priv fn end_results(move c: std.sync.Channel<Done>) { let _ = std.sync.Channel.into_vec(move c) }
+
+pub layer Work.Live: Work needs { nl.native.Os } {
+    let suggest: std.sync.Channel<Job> = jobs()
+    defer end_jobs(move suggest)
+    let files: std.sync.Channel<Job> = jobs()
+    defer end_jobs(move files)
+    let web: std.sync.Channel<Job> = jobs()
+    defer end_jobs(move web)
+    let update: std.sync.Channel<Job> = jobs()
+    defer end_jobs(move update)
+    let script: std.sync.Channel<Job> = jobs()
+    defer end_jobs(move script)
+    let command: std.sync.Channel<Job> = jobs()
+    defer end_jobs(move command)
+    let results: std.sync.Channel<Done> = std.sync.Channel.unbounded<Done>()
+    defer end_results(move results)
+    let script_run: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
+    let command_run: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
+    fn ask(lane: Lane, job: Job) {
+        let _ = match lane {
+            .Suggest => suggest.send(job.clone())
+            .Files => files.send(job.clone())
+            .Web => web.send(job.clone())
+            .Update => update.send(job.clone())
+            .Script => script.send(job.clone())
+            .Command => command.send(job.clone())
+        }
+    }
+    fn next(lane: Lane) -> Option<Job> {
+        try {
+            .Some(match lane {
+                .Suggest => suggest.recv()?
+                .Files => files.recv()?
+                .Web => web.recv()?
+                .Update => update.recv()?
+                .Script => script.recv()?
+                .Command => command.recv()?
+            })
+        } catch { std.sync.ChannelClosed { .. } => .None }
+    }
+    fn tell(done: Done) {
+        let _ = results.send(done.clone())
+        nl.native.Os.ring()
+    }
+    fn told() -> Option<Done> { results.try_recv().ok() }
+    fn supersede(lane: Lane, run: u64) {
+        if lane == .Script { script_run.with { a => a.store(run, .SeqCst) } } else { command_run.with { a => a.store(run, .SeqCst) } }
+    }
+    fn superseded(lane: Lane, run: u64) -> bool {
+        let now = if lane == .Script { script_run.with { a => a.load(.SeqCst) } } else { command_run.with { a => a.load(.SeqCst) } }
+        now != run
+    }
+}
+
+/// One lane's thread: its jobs, until the app ends.
+pub fn serve(lane: Lane) needs { Work, nl.native.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.Log } {
+    while Work.next(lane) is .Some(job) { serve_one(lane, job) }
+}
+
+priv fn serve_one(lane: Lane, job: Job) needs { Work, nl.native.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.Log } {
+    match job {
+        .Suggest(words) => {
+            let r = nl.native.fetch(nl.fetch.Request { url: nl.suggest.url(words), headers: ["Accept: application/json"], timeout_s: 4 })
+            let said: Option<Vec<str>> = if r.status == 200 { nl.suggest.decode(r.body, words) } else { .None }
+            Work.tell(.Suggest { words: words.clone(), said })
+        }
+        .Files(q) => {
+            let found: Option<nl.files.List> = if nl.paths.is_path(q.words) {
+                .Some(nl.scan.complete(q.words, q.home))
+            } else {
+                nl.file_search.find(q)
+            }
+            Work.tell(.Files { words: q.words.clone(), found })
+        }
+        .Rates => {
+            for i in 0..nl.rates_feed.URLS.len {
+                let r = nl.native.fetch(nl.rates_feed.request(i))
+                if r.status == 200 && nl.rates_table.Rates.parse(r.body) is .Some(_) { return Work.tell(.Rates(.Some(r.body))) }
+            }
+            Work.tell(.Rates(.None))
+        }
+        .Sync(request) => Work.tell(.Sync(nl.native.fetch(request)))
+        .Update { copy, baseline } => {
+            let staged = try { Option.Some(nl.update.fetch(copy, baseline)?) } catch {
+                nl.update.NoUpdate.Current => .None
+                nl.update.NoUpdate.Failed(why) => {
+                    std.Log.info("no update: $why")
+                    .None
+                }
+            }
+            Work.tell(.Update(staged))
+        }
+        .Run { program, run, stdout } => {
+            let how = ran(lane, program, run, stdout)
+            Work.tell(.Ended { lane, run, how })
+        }
+    }
+}
+
+/// How often a program that prints nothing is looked at.
+const LOOK_NS: u64 = 100_000_000
+
+/// Runs `p` to its end, or until it is superseded: then it is killed, and
+/// what it started with it. One of its outputs is told (its errors with it
+/// for `stdout`). None when it could not be started.
+priv fn ran(lane: Lane, p: nl.script_screen.Program, run: u64, stdout: bool) -> Option<std.sys.Exit> needs { Work, std.sys.Process, std.Log } {
+    let cmd = std.sys.Command {
+        program: p.argv[0].clone(), args: p.argv[1..].to_vec(), cwd: p.cwd.clone()
+        stdout: .Capture, stderr: .Capture, timeout_ns: 0
+    }
+    let how = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: if stdout { .Capture } else { .Null }
+        stderr: if stdout { .MergeStdout } else { .Capture }
+        own_group: true
+        reset_sigpipe: true
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, how)?
+        loop {
+            if Work.superseded(lane, run) {
+                (move child).abort()
+                return .Some(.Unknown)
+            }
+            let bytes = std.bytes.Bytes.new()
+            let read = try {
+                if stdout { child.read_stdout_within(mut bytes, LOOK_NS)? } else { child.read_stderr_within(mut bytes, LOOK_NS)? }
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => { continue }
+                // Its pipe is gone: it is ending.
+                std.sys.IoError { .. } => 0
+            }
+            if read == 0 { break }
+            Work.tell(.Printed { lane, run, text: std.text.from_utf8_lossy(bytes.view_of()) })
+        }
+        .Some((move child).close_exit()?)
+    } catch {
+        e => {
+            std.Log.warn("${p.argv[0]}: ${e.kind.message()}")
+            .None
+        }
+    }
+}

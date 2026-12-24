@@ -1,0 +1,714 @@
+/// The app round the panel: its window, shown and hidden, its key, the menu
+/// bar icon, and doing what the panel asks (nl.panel's `Ask`), each thing that
+/// takes time on a lane of nl.work.
+namespace nl.app
+
+/// How long after a menu closes the panel takes the keys.
+const MENU_CLOSES_MS: u64 = 50
+/// Nanolight's own row: the panel hides as the row opens, and comes back
+/// after this.
+const REOPEN_MS: u64 = 60
+/// The welcome's both ticks show this long before its last step.
+const TRIED_MS: u64 = 700
+/// A launcher takes a moment to quit: then the welcome looks again.
+const LAUNCHER_QUITS_MS: u64 = 900
+/// The answer's card says it was copied this long.
+const COPIED_MS: u64 = 1400
+const PUSH_AFTER_MS: u64 = 2000
+const PRUNE_EVERY_MS: u64 = 60 * 60 * 1000
+const FIRST_CHECK_MS: u64 = 20 * 1000
+const CHECK_EVERY_MS: u64 = 6 * 60 * 60 * 1000
+/// An update goes in once the panel has been away this long.
+const RESTART_IDLE_MS: u64 = 10 * 1000
+
+/// What is done after a while: only the last time asked for counts.
+@derive(Copy, Eq)
+pub enum Timer { Suggest, Files, Open, OpenSettings, Tried, Look, Uncopied, Push, Prune, Check, Restart }
+
+priv fn Timer.name(t: Timer) -> str {
+    match t {
+        .Suggest => "suggest"
+        .Files => "files"
+        .Open => "open"
+        .OpenSettings => "open-settings"
+        .Tried => "tried"
+        .Look => "look"
+        .Uncopied => "uncopied"
+        .Push => "push"
+        .Prune => "prune"
+        .Check => "check"
+        .Restart => "restart"
+    }
+}
+
+pub enum Msg {
+    Panel(nl.panel.Msg)
+    Focused(bool)
+    Close
+    Event(nl.native.Event)
+    Done(nl.work.Done)
+    Due(Timer)
+}
+
+/// An update found, waiting, or none.
+pub struct Update {
+    copy: Option<nl.update.Copy> = .None
+    checking: bool = false
+    staged: Option<nl.update.Staged> = .None
+}
+
+pub struct App {
+    panel: nl.panel.Panel
+    cfg: nl.config.Config
+    /// The config can be trusted: without it the clipboard is not recorded.
+    config_ok: bool
+    visible: bool = false
+    /// It has had the keys since it was shown: losing them hides it.
+    had_keys: bool = false
+    /// The main screen when it was shown, in points, y up.
+    screen: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Done with the next frame: the window faded in, the page uncovered.
+    fade: bool = false
+    uncover: bool = false
+    quit: bool = false
+    timers: Vec<(Timer, u64)> = []
+    account: nl.account.Account = nl.account.Account {}
+    feed: nl.rates_feed.Feed = nl.rates_feed.Feed {}
+    rates_read: bool = false
+    /// The words asked about once typing pauses.
+    suggest: str = ""
+    files: str = ""
+    files_busy: bool = false
+    /// Counts the programs run: what an older one still says is dropped.
+    script_run: u64 = 0
+    command_run: u64 = 0
+    command: str = ""
+    /// The end of what the command wrote as errors.
+    command_said: str = ""
+    update: Update = Update {}
+}
+
+// ----- starting -----
+
+/// The app as it starts: what the panel lists from, and the switches and the
+/// theme as kept.
+pub fn start(loaded: nl.config.Loaded) -> App needs { nl.kv.Store, nl.native.Os, std.sys.Clock, std.sys.Env, std.sys.Fs, std.Log } {
+    let cfg = loaded.config()
+    let p = nl.panel.Panel { home: nl.dirs.home(), now: now(), dark: nl.native.Os.dark() == 1 }
+    p.away = nl.screen.Away { pop_after: cfg.pop_to_root_seconds }
+    p.starters = nl.apps.starters()
+    p.panes = nl.scan.panes()
+    p.commands = nl.scan.commands()
+    p.quicklinks = usable(nl.prefs.quicklinks())
+    p.tally = nl.launchers.Tally.load(p.now)
+    p.theme = nl.palette.theme_named(nl.prefs.text(.Theme) ?? "")
+    p.choice = nl.prefs.hotkey()
+    // The key is the config's or the Nix module's: the welcome does not ask.
+    p.welcome.skip_key = !nl.platform.key_ui() || cfg.hotkey is .Some(_)
+    p.clips.store = history(cfg, loaded is .Unusable, p.now)
+    let clip = p.clips.store is .Some(_)
+    for t in nl.toggles.ALL {
+        if !t.present(clip) { continue }
+        let on = if t == .Login { nl.native.Os.login(2) == 1 } else { t.kept(if t == .Clipboard { cfg.clipboard.enabled } else { .None }) }
+        p.switches.set(t, on)
+    }
+    p.about.version = nl.build.VERSION
+    let a = App { panel: p, cfg, config_ok: !(loaded is .Unusable) }
+    a.rescan()
+    a.panel.rebuild()
+    a
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// The quicklinks that can be listed; the others are logged.
+priv fn usable(list: Vec<nl.web.Quicklink>) -> Vec<nl.web.Quicklink> needs { std.Log } {
+    let out: Vec<nl.web.Quicklink> = []
+    for i in 0..list.len() {
+        if nl.settings.quicklink_problem(i, list[i]) is .Some(why) {
+            std.Log.warn("quicklink \"${list[i].name}\": $why; ignored")
+        } else {
+            out.push(list[i].clone())
+        }
+    }
+    out
+}
+
+/// The clipboard history of the data folder; none without that folder.
+priv fn history(cfg: nl.config.Config, unusable: bool, now: i64) -> Option<nl.clipboard.Store> needs { std.sys.Env, std.sys.Fs, std.Log } {
+    let dir = std.path.join(nl.dirs.data()?, "clipboard")
+    if (try std.sys.Fs.make_dir_all(nl.paths.dirname(dir).to_owned())).ok() is .None { return .None }
+    // Its own alone: what was copied is private.
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+    let s = nl.clipboard.Store { dir: .Some(dir), cfg: cfg.clipboard.clone(), config_ok: !unusable }
+    s.load(now)
+    .Some(s)
+}
+
+/// A run with a person at it, once the window is there: the key, the menu bar
+/// icon, sync and updates; the welcome when it is due.
+pub fn App.begin(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    a.take_key(a.panel.choice)
+    a.watch_clipboard()
+    if a.panel.clips.store is .Some(_) { a.wait(.Prune, PRUNE_EVERY_MS) }
+    let updated = nl.prefs.text(.Updated) ?? ""
+    nl.prefs.remove(.Updated)
+    if !updated.is_empty() || std.sys.Env.var(nl.update.RESTARTED_ENV) is .Some(_) {
+        a.panel.note = "Updated to ${nl.build.VERSION}"
+    }
+    a.update.copy = nl.update.detect()
+    if a.update.copy is .Some(_) { a.wait(.Check, FIRST_CHECK_MS) }
+    a.sign_in()
+    if !nl.prefs.flag(.Onboarded) {
+        nl.welcome_screen.start(mut a.panel)
+        a.perform()
+        a.show()
+    }
+    a.menu_changed()
+}
+
+// ----- the window -----
+
+/// The panel's size and place: a fifth of the way down the main screen,
+/// centered.
+pub fn App.window(a: App) -> ui.app.WindowSpec {
+    let h = a.panel.height()
+    let s = a.screen
+    ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size { w: nl.chrome.WIDTH, h }
+            origin: .Some(ui.app.Point { x: s.x + (s.w - nl.chrome.WIDTH) / 2.0, y: s.y + s.h * 0.8 - h })
+            visible: a.visible
+        }
+        theme: if a.panel.dark { .Dark } else { .Light }
+    }
+}
+
+priv fn App.show(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.Log } {
+    if a.visible { return }
+    // Where a paste from the clipboard history goes.
+    nl.native.Os.note_front()
+    // Freed a key in System Settings, quit a launcher: look again.
+    if a.panel.screen == .Welcome { a.panel.welcome.holders = nl.native.holders() }
+    a.screen = nl.native.screen()
+    a.panel.dark = nl.native.Os.dark() == 1
+    a.panel.now = now()
+    a.rescan()
+    // At the root again: a script running in it ends.
+    if a.panel.show() { a.stop_script() }
+    nl.native.Os.unseen()
+    a.visible = true
+    a.had_keys = false
+    a.fade = true
+    if a.account.stale(a.panel.now) { a.sync() }
+}
+
+priv fn App.hide(mut a: App) needs { nl.native.Os, ui.WindowHost, std.sys.Clock } {
+    if !a.visible { return }
+    a.panel.now = now()
+    a.panel.hidden()
+    a.visible = false
+    if a.update.staged is .Some(_) { a.wait(.Restart, RESTART_IDLE_MS) }
+}
+
+priv fn App.toggle(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.Log } {
+    if a.panel.screen == .Welcome && nl.welcome_screen.pressed(mut a.panel, a.visible) { a.wait(.Tried, TRIED_MS) }
+    if a.visible { a.hide() } else { a.show() }
+}
+
+/// The apps and the script commands again: those added or removed since are
+/// found. When nothing changed the lists stay.
+priv fn App.rescan(mut a: App) needs { nl.native.Os, std.sys.Env, std.sys.Fs, std.Log } {
+    let roots: Vec<str> = []
+    if scripts_folder() is .Some(own) { roots.push(own) }
+    for d in a.cfg.script_dirs { roots.push(d.clone()) }
+    let fresh = nl.launchers.Index.new(nl.apps.all(a.panel.home, a.cfg.app_dirs), nl.scan.scripts(roots))
+    if fresh == a.panel.index { return }
+    a.panel.index = fresh
+    // Older counts kept by name are their app's or script's from now on.
+    a.panel.tally.adopt(a.panel.index)
+}
+
+/// The folder script commands are kept in, made if it isn't there.
+priv fn scripts_folder() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.path.join(nl.dirs.data()?, "script-commands")
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    .Some(dir)
+}
+
+// ----- timers -----
+
+priv fn App.wait(mut a: App, t: Timer, ms: u64) needs { ui.WindowHost } {
+    a.stop(t)
+    a.timers.push((t, ui.WindowHost.now_ns() + ms * 1_000_000))
+}
+
+priv fn App.stop(mut a: App, t: Timer) { a.timers.retain { x => x.0 != t } }
+
+/// Declares the window, and what wakes the app.
+pub fn App.shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, nl.chrome.APP_NAME, a.window())
+    sh.on_change({ info => .Focused(info.focused) })
+    sh.on_close(.Close)
+    for (t, at) in a.timers { sh.at(t.name(), at, .Due(t)) }
+}
+
+// ----- what happens -----
+
+pub fn App.on(mut a: App, move msg: Msg) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    a.panel.now = now()
+    match move msg {
+        .Panel(m) => a.panel.on(move m)
+        .Focused(on) => {
+            if on { a.had_keys = a.visible } else if a.had_keys { a.hide() }
+        }
+        .Close => { a.quit = true }
+        .Event(e) => a.event(e)
+        .Done(d) => a.done(d)
+        .Due(t) => {
+            a.stop(t)
+            a.due(t)
+        }
+    }
+    a.perform()
+}
+
+priv fn App.event(mut a: App, e: nl.native.Event) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    match e {
+        .Hotkey | .Toggle => a.toggle()
+        .Quit => { a.quit = true }
+        .Escape => a.panel.escape()
+        .OpenOut(now) => {
+            let shown = if a.panel.screen is .Page { url, .. } { url.clone() } else { "" }
+            nl.native.open_url(if now.is_empty() { shown } else { now })
+            a.hide()
+        }
+        .Recorded(r) => nl.settings_screen.recorded(mut a.panel, r)
+        .Copied => a.copied()
+        .Menu(name) => match name {
+            "open" => a.wait(.Open, MENU_CLOSES_MS)
+            "settings" => a.wait(.OpenSettings, MENU_CLOSES_MS)
+            "welcome" => {
+                nl.welcome_screen.start(mut a.panel)
+                a.hide()
+                a.wait(.Open, MENU_CLOSES_MS)
+            }
+            "suggest" => a.panel.turn(.Suggest, !a.panel.switches.suggest, .Here)
+            "update" => if a.update.staged is .Some(_) { a.restart() } else { a.check() }
+            "quit" => { a.quit = true }
+            _ => {}
+        }
+    }
+}
+
+priv fn App.due(mut a: App, t: Timer) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    match t {
+        // Typed on, or turned off, while it waited: none are coming.
+        .Suggest => {
+            let words = a.suggest.clone()
+            if a.panel.wants(words) { nl.work.Work.ask(.Suggest, .Suggest(words)) } else { a.panel.answered(words, .None) }
+        }
+        .Files => a.look_for_files()
+        .Open => a.show()
+        .OpenSettings => {
+            a.show()
+            a.panel.open(.Settings)
+        }
+        .Tried => nl.welcome_screen.tried(mut a.panel)
+        .Look => { a.panel.welcome.holders = nl.native.holders() }
+        .Uncopied => { a.panel.copied = false }
+        .Push => a.sync()
+        .Prune => {
+            if a.panel.clips.store.take() is .Some(store) {
+                let _ = store.prune(a.panel.now)
+                a.panel.clips.store = .Some(move store)
+            }
+            a.wait(.Prune, PRUNE_EVERY_MS)
+        }
+        .Check => {
+            a.check()
+            a.wait(.Check, CHECK_EVERY_MS)
+        }
+        // In use: going away asks again.
+        .Restart => if !a.visible { a.restart() }
+    }
+}
+
+priv fn App.done(mut a: App, d: nl.work.Done) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.Log } {
+    match d {
+        .Suggest { words, said } => a.panel.answered(words, said)
+        .Files { words, found } => {
+            a.files_busy = false
+            if words != a.files { return a.look_for_files() }
+            if found is .Some(list) { a.panel.files_found(words, list) }
+        }
+        .Rates(body) => a.rates_came(body)
+        .Sync(reply) => {
+            if a.account.answered(reply, a.settings(), a.panel.now) is .Some(merged) { a.adopt(merged) }
+            a.synced()
+        }
+        .Update(staged) => {
+            a.update.checking = false
+            let .Some(s) = staged else { return }
+            a.panel.about.ready = .Some(s.version.clone())
+            a.update.staged = .Some(s.clone())
+            a.menu_changed()
+            if !a.visible { a.wait(.Restart, RESTART_IDLE_MS) }
+        }
+        .Printed { lane, run, text } => {
+            if lane == .Script && run == a.script_run { nl.script_screen.printed(mut a.panel, text) }
+            if lane == .Command && run == a.command_run { a.command_said = tail("${a.command_said}$text", 160) }
+        }
+        .Ended { lane, run, how } => {
+            if lane == .Script && run == a.script_run {
+                if how is .Some(exit) {
+                    nl.script_screen.ended(mut a.panel, if exit is .Code { code } { .Some(code.to_i32()) } else { .None })
+                } else {
+                    nl.script_screen.not_started(mut a.panel)
+                }
+            }
+            if lane == .Command && run == a.command_run { a.command_ended(how) }
+        }
+    }
+}
+
+/// The last `max` bytes of `text`, no character cut.
+priv fn tail(text: str, max: u64) -> str {
+    let from = std.u64.saturating_sub(text.len(), max)
+    while !text.is_char_boundary(from) { from += 1 }
+    text[from..].clone()
+}
+
+// ----- what the panel asks -----
+
+pub fn App.perform(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    // What is done may ask again: a cached table brings the rows again.
+    while !a.panel.asks.is_empty() {
+        for ask in a.panel.take_asks() { a.do_ask(ask) }
+    }
+}
+
+priv fn App.do_ask(mut a: App, ask: nl.panel.Ask) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log } {
+    match ask {
+        .Hide => a.hide()
+        .OpenUrl(url) => nl.native.open_url(url)
+        .OpenPath(path) => {
+            if nl.native.is_self(path) {
+                // Already open: the panel comes back, empty, rather than the
+                // system starting a second copy.
+                a.panel.query.set("")
+                return a.wait(.Open, REOPEN_MS)
+            }
+            nl.apps.open(path)
+        }
+        .OpenScripts => { if scripts_folder() is .Some(dir) { nl.native.open_path(dir) } }
+        .Page(url) => {
+            a.uncover = url is .Some(_)
+            if url is .Some(u) {
+                nl.native.load_page(u, nl.chrome.HEADER_H + 1.0, nl.chrome.FOOTER_H + 1.0)
+            } else {
+                nl.native.Os.page_hide()
+            }
+        }
+        .Complete(words) => {
+            a.suggest = words.clone()
+            a.wait(.Suggest, nl.suggest.PAUSE_MS)
+        }
+        .Files(words) => {
+            a.files = words.clone()
+            a.wait(.Files, nl.suggest.PAUSE_MS)
+        }
+        .Rates => a.rates_wanted()
+        .CopyText(text) => {
+            let _ = nl.native.copy(.Text { text: text.clone() })
+            if a.panel.copied { a.wait(.Uncopied, COPIED_MS) }
+        }
+        .Command(c) => {
+            a.command_run += 1
+            a.command = c.name.clone()
+            a.command_said = ""
+            nl.work.Work.supersede(.Command, a.command_run)
+            let program = nl.script_screen.Program { argv: c.argv.clone(), cwd: "" }
+            nl.work.Work.ask(.Command, .Run { program, run: a.command_run, stdout: false })
+        }
+        .Run(program) => {
+            a.stop_script()
+            nl.work.Work.ask(.Script, .Run { program: program.clone(), run: a.script_run, stdout: true })
+        }
+        .StopScript => a.stop_script()
+        .Paste(content) => a.paste(content)
+        .CopyEntry(content) => {
+            let how: nl.clipboard_screen.Outcome = if nl.native.copy(content) { .Copied } else { .Failed }
+            a.panel.clips.note = how.note()
+        }
+        .UseKey(c) => a.take_key(c)
+        .Record(on) => {
+            if on && nl.native.Os.record(1) == 1 {
+                // Pressed now, the key in use is recorded too.
+                nl.native.Os.hotkey_off()
+            } else {
+                // No recorder, no recording: the key stays registered.
+                let _ = nl.native.Os.record(0)
+                a.panel.settings.key_input = .Idle
+                a.take_key(a.panel.choice)
+            }
+        }
+        .Switched { toggle, on } => {
+            match toggle {
+                .Login => { a.panel.switches.login = nl.native.Os.login(if on { 1 } else { 0 }) == 1 }
+                .Clipboard => a.watch_clipboard()
+                _ => {}
+            }
+            a.menu_changed()
+        }
+        .Tint(_) => a.menu_changed()
+        .Sync => {
+            a.account.changed()
+            if a.account.push { a.wait(.Push, PUSH_AFTER_MS) }
+        }
+        .CheckUpdates => a.check()
+        .RestartToUpdate => a.restart()
+        .LookAtKeys => { a.panel.welcome.holders = nl.native.holders() }
+        .FreeKey(clash) => {
+            if clash.system is .Some(_) {
+                nl.native.open_url(nl.settings_panes.KEYBOARD_URL)
+            } else {
+                for name in clash.launchers { nl.native.quit_launcher(name) }
+            }
+            a.wait(.Look, LAUNCHER_QUITS_MS)
+        }
+        .Quit => { a.quit = true }
+    }
+}
+
+priv fn App.take_key(a: App, c: nl.keys.Choice) needs { nl.native.Os, std.Log } {
+    if !nl.native.use_key(c) { std.Log.warn("${c.text()} can't be registered; open it from the menu bar") }
+}
+
+/// One lookup at a time, and only of what is still typed.
+priv fn App.look_for_files(mut a: App) needs { nl.kv.Store, nl.work.Work } {
+    if a.files_busy || a.files.is_empty() || a.files != a.panel.words() || !a.panel.switches.files { return }
+    a.files_busy = true
+    nl.work.Work.ask(.Files, .Files(nl.file_search.Query {
+        words: a.files.clone()
+        home: a.panel.home.clone()
+        locations: nl.prefs.text(.FilesLocations) ?? ""
+        exclusions: nl.prefs.text(.FilesExclusions) ?? ""
+    }))
+}
+
+/// What a script still running prints is dropped, and it is ended.
+priv fn App.stop_script(mut a: App) needs { nl.work.Work } {
+    a.script_run += 1
+    nl.work.Work.supersede(.Script, a.script_run)
+}
+
+/// A system command that worked takes the panel away; one that didn't says why.
+priv fn App.command_ended(mut a: App, how: Option<std.sys.Exit>) needs { nl.native.Os, ui.WindowHost, std.sys.Clock } {
+    if how == .Some(.Code { code: 0 }) { return a.hide() }
+    let last = nl.script_screen.last_line(a.command_said)
+    let why = if !last.is_empty() {
+        last
+    } else {
+        match how {
+            .None => "could not be started"
+            .Some(.Code { code }) => "exited with code $code"
+            _ => "was stopped"
+        }
+    }
+    a.panel.note = "${a.command}: $why"
+}
+
+// ----- the clipboard -----
+
+/// The watcher follows the switch; without a config that can be trusted
+/// nothing is recorded.
+priv fn App.watch_clipboard(mut a: App) needs { nl.native.Os, std.Log } {
+    let on = a.panel.switches.clipboard
+    if a.panel.clips.store.take() is .Some(store) {
+        store.on = on
+        a.panel.clips.store = .Some(move store)
+    }
+    a.panel.clips.status = if !a.config_ok {
+        .Some("Clipboard history is paused until the config file loads.")
+    } else if !on {
+        .Some("Clipboard history is off. Turn it on in Settings.")
+    } else {
+        .None
+    }
+    if a.panel.clips.store is .None { return }
+    let watching = nl.native.Os.clip_watch(if on && a.config_ok { 1 } else { 0 }) == 1
+    if on && a.config_ok && !watching { std.Log.warn("clipboard history could not start") }
+}
+
+priv fn App.copied(mut a: App) needs { nl.native.Os, std.sys.Fs, std.Log } {
+    let .Some(store) = a.panel.clips.store.take() else { return }
+    let item = nl.native.copied({ source => store.excluded(source) })
+    let added = if move item is .Some(i) { store.add(move i, a.panel.now) } else { false }
+    a.panel.clips.store = .Some(move store)
+    if added && a.panel.screen == .Clipboard { nl.clipboard_screen.changed(mut a.panel) }
+}
+
+priv fn App.paste(mut a: App, content: nl.clipboard.Content) needs { nl.native.Os, ui.WindowHost, std.sys.Clock } {
+    let how: nl.clipboard_screen.Outcome = if !nl.native.copy(content) {
+        .Failed
+    } else {
+        match nl.native.Os.keys_allowed() {
+            0 => .NoPermission
+            1 => .Pasted
+            _ => .Unsupported
+        }
+    }
+    a.panel.clips.note = how.note()
+    if how == .Pasted {
+        a.hide()
+        nl.native.Os.paste()
+    }
+}
+
+// ----- currency rates -----
+
+/// A conversion is listed: the table kept on disk the first time, then a
+/// fetch when none is in hand or it is a day old.
+priv fn App.rates_wanted(mut a: App) needs { nl.kv.Store, nl.work.Work, std.sys.Env, std.sys.Fs, std.Log } {
+    if !a.rates_read {
+        a.rates_read = true
+        a.feed.fetched = nl.prefs.int(.RatesAt)
+        if kept_rates() is .Some(r) { return a.panel.rates_landed(.Some(r), false) }
+    }
+    if a.feed.due(a.panel.rates is .Some(_), a.panel.now) {
+        a.feed.begin(a.panel.now)
+        nl.work.Work.ask(.Web, .Rates)
+    }
+}
+
+priv fn rates_file() -> Option<str> needs { std.sys.Env } { .Some(std.path.join(nl.dirs.data()?, "rates.json")) }
+
+priv fn kept_rates() -> Option<nl.rates_table.Rates> needs { std.sys.Env, std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(rates_file()?, nl.rates_table.MAX_BYTES)).ok()?
+    nl.rates_table.Rates.parse(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn App.rates_came(mut a: App, body: Option<str>) needs { nl.kv.Store, std.sys.Env, std.sys.Fs, std.Log } {
+    a.feed.busy = false
+    let .Some(text) = body else { return a.panel.rates_landed(.None, a.panel.rates is .None) }
+    a.feed.fetched = a.panel.now
+    // Unkept, the next launch fetches again.
+    let _ = nl.prefs.set_int(.RatesAt, a.panel.now)
+    if rates_file() is .Some(path) {
+        std.sys.Fs.write(path, std.bytes.of_str(text)) ?? std.Log.warn("the rates weren't kept in $path")
+    }
+    a.panel.rates_landed(nl.rates_table.Rates.parse(text), false)
+}
+
+// ----- sync -----
+
+priv fn App.sign_in(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.Log } {
+    a.account.cfg = a.cfg.sync.clone()
+    if a.account.wants_token() {
+        try {
+            let bytes = std.sys.Fs.read_regular_bounded(a.cfg.sync.token_file, nl.account.MAX_TOKEN_FILE)?
+            a.account.use_token(std.text.from_utf8_lossy(bytes.view_of()))
+        } catch { e => a.account.failed("cannot read token_file (${e.kind.message()})") }
+        a.sync()
+    }
+    a.synced()
+}
+
+/// This machine's synced settings now.
+priv fn App.settings(a: App) -> nl.settings.Settings needs { nl.kv.Store, std.Log } {
+    nl.settings.Settings {
+        hotkey: a.panel.choice.name()
+        suggest: a.panel.switches.suggest
+        at: nl.prefs.int(.SyncAt)
+        launches: a.panel.index.launches(a.panel.tally.counts)
+        quicklinks: a.panel.quicklinks.clone()
+    }
+}
+
+priv fn App.sync(mut a: App) needs { nl.kv.Store, nl.work.Work, std.Log } {
+    if a.account.sync(a.settings(), a.panel.now) is .Some(request) { nl.work.Work.ask(.Web, .Sync(request)) }
+}
+
+/// A sync ended, or could not begin: said, and what waited for it sent.
+priv fn App.synced(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui.WindowHost, std.sys.Clock, std.Log } {
+    a.menu_changed()
+    if a.account.push { a.wait(.Push, PUSH_AFTER_MS) }
+    if a.account.dirty && a.account.inflight is .None {
+        a.account.dirty = false
+        a.sync()
+    }
+}
+
+/// The account's settings, merged with this machine's, taken here.
+priv fn App.adopt(mut a: App, s: nl.settings.Settings) needs { nl.kv.Store, std.Log } {
+    if nl.keys.Choice.parse(s.hotkey) is .Some(c) && c != a.panel.choice { a.panel.use_key(c, .Synced) }
+    a.panel.turn(.Suggest, s.suggest, .Synced)
+    // Unkept, the next sync sends this machine's older time.
+    let _ = nl.prefs.set_int(.SyncAt, s.at)
+    for l in s.launches {
+        if a.panel.index.find(l.path, l.name) is .Some(item) {
+            a.panel.tally.raise(a.panel.index.key(item).to_owned(), l.count, a.panel.now)
+        }
+    }
+    a.panel.tally.save()
+    let links = usable(s.quicklinks)
+    if links != a.panel.quicklinks {
+        nl.prefs.set_quicklinks(links)
+        a.panel.quicklinks = links
+    }
+    a.panel.rebuild()
+}
+
+// ----- updates -----
+
+priv fn App.check(mut a: App) needs { nl.work.Work } {
+    let .Some(copy) = a.update.copy else { return }
+    if a.update.checking { return }
+    a.update.checking = true
+    let baseline = if a.update.staged is .Some(s) { s.version.clone() } else { nl.build.VERSION }
+    nl.work.Work.ask(.Update, .Update { copy: copy.clone(), baseline })
+}
+
+/// Restarts into the update that waits.
+priv fn App.restart(mut a: App) needs { nl.kv.Store, std.sys.Fs, std.sys.Process, std.Log } {
+    if !a.install() { return }
+    if a.update.copy is .Some(copy) { nl.update.relaunch(copy) }
+    a.quit = true
+}
+
+/// Puts the update that waits in place: the next launch runs it.
+pub fn App.install(mut a: App) -> bool needs { nl.kv.Store, std.sys.Fs, std.sys.Process, std.Log } {
+    let .Some(staged) = a.update.staged.take() else { return false }
+    let .Some(copy) = a.update.copy else { return false }
+    a.panel.about.ready = .None
+    if !nl.update.install(copy, staged) { return false }
+    // Unkept, the new copy only leaves out "Updated to".
+    let _ = nl.prefs.set_text(.Updated, staged.version)
+    true
+}
+
+// ----- the menu bar icon -----
+
+/// What the icon and its menu show changed.
+priv fn App.menu_changed(mut a: App) needs { nl.native.Os, std.sys.Clock } {
+    let sync = a.account.status(now())
+    a.panel.about.sync = sync.clone()
+    if !nl.platform.tray() { return }
+    let lines: Vec<str> = [
+        "settings\t\t,\tSettings…"
+        "open\t\t\tOpen ${nl.chrome.APP_NAME}"
+        "welcome\t\t\tWelcome…"
+        "suggest\t${if a.panel.switches.suggest { "c" } else { "" }}\t\tGoogle Suggestions"
+        "-"
+        "sync\td\t\t$sync"
+        "-"
+    ]
+    if nl.platform.updater() {
+        let off = if a.update.copy is .None { "d" } else { "" }
+        let label = if a.update.staged is .Some(s) { "Restart to Update to ${s.version}" } else { "Check for Updates" }
+        lines.push("update\t$off\t\t$label")
+    }
+    lines.push("quit\t\tq\tQuit ${nl.chrome.APP_NAME}")
+    nl.native.tray(a.panel.switches.menu_bar, a.panel.theme.glyph(), lines)
+}

@@ -1,0 +1,232 @@
+/// What the app asks of the system: native/nl_native.h, a file per system.
+namespace nl.native
+
+pub shareable extern service Os {
+    fn blob_len(blob: u64) -> u64 = "nl_blob_len";
+    fn blob_code(blob: u64) -> i64 = "nl_blob_code";
+    fn blob_take(blob: u64, mut into: [u8]) = "nl_blob_take";
+    fn wake(host: u64) = "nl_wake";
+    fn ring() = "nl_ring";
+    fn next_event() -> u64 = "nl_next_event";
+    fn pref_get(key: [u8]) -> u64 = "nl_pref_get";
+    fn pref_set(key: [u8], value: [u8]) -> u32 = "nl_pref_set";
+    fn pref_remove(key: [u8]) = "nl_pref_remove";
+    fn fetch(url: [u8], put: u32, headers: [u8], body: [u8], timeout_s: u64) -> u64 = "nl_fetch";
+    fn fetched(fetch: u64) -> u64 = "nl_fetched";
+    fn prepare() = "nl_prepare";
+    fn screen(mut into: [f32]) = "nl_screen";
+    fn dark() -> u32 = "nl_dark";
+    fn unseen() = "nl_unseen";
+    fn fade_in() = "nl_fade_in";
+    fn page_load(url: [u8], top: f32, bottom: f32) = "nl_page_load";
+    fn page_show() = "nl_page_show";
+    fn page_hide() = "nl_page_hide";
+    fn hotkey(code: u32, mods: u32) -> u32 = "nl_hotkey";
+    fn hotkey_off() = "nl_hotkey_off";
+    fn hotkey_taken(code: u32, mods: u32) -> u32 = "nl_hotkey_taken";
+    fn record(on: u32) -> u32 = "nl_record";
+    fn system_keys() -> u64 = "nl_system_keys";
+    fn system_key_off(id: u32) = "nl_system_key_off";
+    fn tray(shown: u32, symbol: [u8], menu: [u8]) = "nl_tray";
+    fn claim() -> u32 = "nl_claim";
+    fn send_toggle() -> u32 = "nl_send_toggle";
+    fn is_self(path: [u8]) -> u32 = "nl_is_self";
+    fn login(set: u32) -> u32 = "nl_login";
+    fn open_url(url: [u8]) = "nl_open_url";
+    fn open_path(path: [u8]) = "nl_open_path";
+    fn app_names(paths: [u8]) -> u64 = "nl_app_names";
+    fn running() -> u64 = "nl_running";
+    fn quit_app(bundle: [u8]) = "nl_quit_app";
+    fn clip_watch(on: u32) -> u32 = "nl_clip_watch";
+    fn clip_source() -> u64 = "nl_clip_source";
+    fn clip_read(max_text: u64, max_files: u64, max_image: u64) -> u64 = "nl_clip_read";
+    fn clip_write(kind: u32, bytes: [u8]) -> u32 = "nl_clip_write";
+    fn note_front() = "nl_note_front";
+    fn keys_allowed() -> u32 = "nl_keys_allowed";
+    fn paste() = "nl_paste";
+}
+
+priv fn raw(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// Bytes handed back, and the number that came with them.
+pub struct Blob { code: i64, bytes: Vec<u8> }
+
+/// The bytes at `handle`, which is then gone; none for 0.
+priv fn take(handle: u64) -> Option<Blob> needs { Os } {
+    if handle == 0 { return .None }
+    let code = Os.blob_code(handle)
+    let bytes: Vec<u8> = Vec.filled(Os.blob_len(handle), 0u8)
+    Os.blob_take(handle, mut bytes)
+    .Some(Blob { code, bytes })
+}
+
+pub fn Blob.text(b: Blob) -> str { std.text.from_utf8_lossy(b.bytes.view_of()) }
+
+priv fn lines(handle: u64) -> Vec<str> needs { Os } {
+    let .Some(b) = take(handle) else { return [] }
+    [l.clone() for l in b.text().split("\n") if !l.is_empty()]
+}
+
+@derive(Eq)
+pub enum Event {
+    /// A menu item chosen, by its name.
+    Menu(str)
+    /// Escape, or ⌘↩ at an address, while a page has the keys.
+    Escape
+    OpenOut(str)
+    Recorded(nl.keys.Recorded)
+    Hotkey
+    Toggle
+    Quit
+    Copied
+}
+
+/// What happened outside the panel, the oldest first; none once all is told.
+pub fn next_event() -> Option<Event> needs { Os } {
+    let b = take(Os.next_event())?
+    match b.code {
+        1 => .Some(.Menu(b.text()))
+        2 => .Some(.Escape)
+        3 => .Some(.OpenOut(b.text()))
+        4 => {
+            let n = [std.num.parse_u64(x) ?? 0 for x in b.text().split(" ")]
+            .Some(.Recorded(if n.len() == 3 { nl.keys.recorded(n[0].to_u32(), n[1], n[2].to_u32()) } else { .Unusable }))
+        }
+        5 => .Some(.Hotkey)
+        6 => .Some(.Toggle)
+        7 => .Some(.Quit)
+        _ => .Some(.Copied)
+    }
+}
+
+/// The Mac's kept values: the app's NSUserDefaults.
+pub layer nl.kv.Store.Defaults: nl.kv.Store needs { Os } {
+    fn get(key: str) -> Option<str> { if take(Os.pref_get(raw(key).view_of())) is .Some(b) { .Some(b.text()) } else { .None } }
+    fn set(key: str, value: str) -> bool { Os.pref_set(raw(key).view_of(), raw(value).view_of()) == 1 }
+    fn remove(key: str) { Os.pref_remove(raw(key).view_of()) }
+}
+
+/// How often a request out is looked at.
+const LOOK_NS: i64 = 10_000_000
+
+/// Waits for the answer: not for the main thread.
+pub fn fetch(r: nl.fetch.Request) -> nl.fetch.Reply needs { Os, std.tasks.Tasks } {
+    let put: u32 = if r.method == .Put { 1 } else { 0 }
+    let headers = std.text.join(r.headers, "\n")
+    let out = Os.fetch(raw(r.url).view_of(), put, raw(headers).view_of(), raw(r.body).view_of(), r.timeout_s)
+    let answer: u64 = 0
+    while answer == 0 {
+        std.tasks.sleep(std.time.Duration { ns: LOOK_NS }) ?? return nl.fetch.Reply { error: "canceled" }
+        answer = Os.fetched(out)
+    }
+    let .Some(b) = take(answer) else { return nl.fetch.Reply { error: "no answer" } }
+    if b.code == 0 { return nl.fetch.Reply { error: b.text() } }
+    nl.fetch.Reply { status: b.code.to_u64(), body: b.text() }
+}
+
+/// The main screen in points, y up.
+pub fn screen() -> ui.Rect needs { Os } {
+    let v: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    Os.screen(mut v)
+    ui.Rect { x: v[0], y: v[1], w: v[2], h: v[3] }
+}
+
+/// The names the Finder shows for `paths`, each with its Mandarin reading in
+/// ASCII, or "".
+pub fn app_names(paths: Vec<str>) -> Vec<(str, str)> needs { Os } {
+    let out: Vec<(str, str)> = []
+    for line in lines(Os.app_names(raw(std.text.join(paths, "\n")).view_of())) {
+        let parts = line.split("\t")
+        out.push((parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" }))
+    }
+    out
+}
+
+/// Who holds the keys the choices may clash with, as this computer says now.
+pub fn holders() -> nl.shortcut_clash.Holders needs { Os } {
+    if !nl.platform.system_shortcuts() {
+        let taken: Vec<u64> = []
+        for i in 0..nl.keys.ALL.len {
+            if Os.hotkey_taken(nl.keys.ALL[i].code, nl.keys.ALL[i].mods) == 1 { taken.push(i) }
+        }
+        return nl.shortcut_clash.Holders { taken }
+    }
+    let running = lines(Os.running())
+    let names = [name.clone() for (name, bundle) in nl.shortcut_clash.LAUNCHERS if running.contains(bundle)]
+    nl.shortcut_clash.Holders { system: system_keys(), running: names }
+}
+
+priv fn system_keys() -> Vec<nl.shortcut_clash.SystemKey> needs { Os } {
+    let found: Vec<nl.shortcut_clash.SystemKey> = []
+    for line in lines(Os.system_keys()) {
+        let n = [std.num.parse_u64(x) ?? 0 for x in line.split(" ")]
+        if n.len() < 4 { continue }
+        found.push(nl.shortcut_clash.SystemKey { id: n[0].to_u32(), enabled: n[1] == 1, key: n[2].to_u32(), mods: n[3] })
+    }
+    nl.shortcut_clash.with_defaults(found)
+}
+
+/// The key that opens the panel, from now on; false when it can't be had.
+pub fn use_key(c: nl.keys.Choice) -> bool needs { Os } {
+    // WindowServer can keep a system shortcut on after a restart though the
+    // table has it off, and then takes the key first.
+    if nl.platform.system_shortcuts() {
+        for k in system_keys() {
+            if !k.enabled && nl.shortcut_clash.default_key(k.id) == .Some(c) { Os.system_key_off(k.id) }
+        }
+    }
+    Os.hotkey(c.code, c.mods) == 1
+}
+
+/// Asks a launcher to quit, as its Quit menu item would.
+pub fn quit_launcher(name: str) needs { Os } {
+    for (known, bundle) in nl.shortcut_clash.LAUNCHERS {
+        if known == name { Os.quit_app(raw(bundle).view_of()) }
+    }
+}
+
+pub fn open_url(url: str) needs { Os } { Os.open_url(raw(url).view_of()) }
+
+/// Opens an app without waiting for it, else a file or a folder.
+pub fn open_path(path: str) needs { Os } { Os.open_path(raw(path).view_of()) }
+
+pub fn is_self(path: str) -> bool needs { Os } { Os.is_self(raw(path).view_of()) == 1 }
+
+pub fn load_page(url: str, top: f32, bottom: f32) needs { Os } { Os.page_load(raw(url).view_of(), top, bottom) }
+
+/// The menu bar icon and its menu's lines (nl_native.h).
+pub fn tray(shown: bool, symbol: str, menu: Vec<str>) needs { Os } {
+    Os.tray(if shown { 1 } else { 0 }, raw(symbol).view_of(), raw(std.text.join(menu, "\n")).view_of())
+}
+
+/// What the clipboard holds now, unless its source is one `excluded` names:
+/// nothing of a copy from there, or of a concealed one, is read.
+pub fn copied(excluded: |str| -> bool) -> Option<nl.clipboard.Item> needs { Os, std.Log } {
+    let from = take(Os.clip_source())?
+    let source = from.text()
+    if from.code == 1 { return .Some(nl.clipboard.Item { kind: .Text, concealed: true, source }) }
+    if excluded(source) { return .None }
+    let b = take(Os.clip_read(nl.clipboard.Kind.Text.cap(), nl.clipboard.Kind.File.cap(), nl.clipboard.Kind.Image.cap()))?
+    match b.code {
+        1 => .Some(nl.clipboard.Item { kind: .Text, text: b.text(), source })
+        2 => .Some(nl.clipboard.Item { kind: .File, text: b.text(), source })
+        3 => {
+            let (width, height) = nl.clipboard.png_size(b.bytes.view_of()) ?? (0, 0)
+            .Some(nl.clipboard.Item { kind: .Image, png: b.bytes, width, height, source })
+        }
+        4 => {
+            std.Log.info("clipboard: a copy was not kept: too large")
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Makes it the clipboard's one item; false when it can't be.
+pub fn copy(c: nl.clipboard.Content) -> bool needs { Os } {
+    match c {
+        .Text { text } => Os.clip_write(1, raw(text).view_of()) == 1
+        .File { paths } => Os.clip_write(2, raw(paths).view_of()) == 1
+        .Image { png } => Os.clip_write(3, png.view_of()) == 1
+    }
+}

@@ -149,7 +149,7 @@ pub fn Choice.parse(s: str) -> Option<nl.keys.Choice> {
 }
 
 /// A key pressed while Settings records one (recorder.blood).
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Recorded {
     Key(Choice)
     /// Esc by itself: recording stops, the key stays as it was.
