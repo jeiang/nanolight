@@ -13,17 +13,33 @@ pub fn expand(path: str, home: str) -> Option<str> {
     .Some(out)
 }
 
-/// The folder `path` is in: "/" for what is in the root, and for the root.
-pub fn dirname(path: str) -> view str {
-    let end = path.rfind("/") ?? 0
-    path[..if end == 0 && path.starts_with("/") { 1 } else { end }]
+/// Whether `c` parts a path's folders: Windows takes either slash.
+priv fn parts(c: u8) -> bool { c == '/' || (c == '\\' && nl.platform.windows()) }
+
+/// `name` in the folder `dir`, with the slash this system writes.
+pub fn join(dir: str, name: str) -> str {
+    if !nl.platform.windows() { return std.path.join(dir, name) }
+    if dir.is_empty() || parts(dir.byte(dir.len() - 1)) { "$dir$name" } else { "$dir\\$name" }
 }
 
-/// The last part of `path`; the root is its own.
-pub fn basename(path: str) -> view str {
-    if path == "/" { return path[..] }
-    path[if (try path.rfind("/")).ok() is .Some(i) { i + 1 } else { 0 }..]
+/// Where the last part of `path` starts; the root is its own.
+pub fn name_at(path: str) -> u64 {
+    if path == "/" { return 0 }
+    let i = path.len()
+    while i > 0 && !parts(path.byte(i - 1)) { i -= 1 }
+    i
 }
+
+/// The folder `path` is in: the root for what is in it, and for itself.
+pub fn dirname(path: str) -> view str {
+    if path == "/" { return path[..] }
+    let at = name_at(path)
+    let in_root = at == 1 || (at == 3 && nl.platform.windows() && path.byte(1) == ':')
+    path[..if at == 0 || in_root { at } else { at - 1 }]
+}
+
+/// The last part of `path`.
+pub fn basename(path: str) -> view str { path[name_at(path)..] }
 
 /// The folder `path` is in, with `~` for the home folder.
 pub fn parent(path: str, home: str) -> str {
@@ -34,7 +50,8 @@ pub fn parent(path: str, home: str) -> str {
 
 /// Whether `path` is `root` or inside it.
 pub fn within(path: str, root: str) -> bool {
-    path.starts_with(root) && (path.len() == root.len() || root.ends_with("/") || path.byte(root.len()) == '/')
+    let n = root.len()
+    path.starts_with(root) && (path.len() == n || (n > 0 && parts(root.byte(n - 1))) || parts(path.byte(n)))
 }
 
 /// Whether one of `path`'s folders (or its name) is `component`, which may
@@ -58,5 +75,10 @@ test "paths are spelled out, shortened and compared by whole folders" {
     assert parent("/Users/me/x/y", "/Users/me") == "~/x" && parent("/Users/me/x", "/Users/me") == "~"
     assert parent("/Users/meg/x", "/Users/me") == "/Users/meg"
     assert within("/a/b", "/a") && within("/a", "/a") && within("/a", "/") && !within("/ab", "/a")
+    if nl.platform.windows() {
+        assert join("C:\\a", "b") == "C:\\a\\b" && join("C:\\", "b") == "C:\\b" && join("a/", "b") == "a/b"
+        assert dirname("C:\\a\\b") == "C:\\a" && dirname("C:\\a") == "C:\\" && basename("C:\\a/b\\c") == "c"
+        assert parent("C:\\u\\me\\x\\y", "C:\\u\\me") == "~\\x" && !within("C:\\ab", "C:\\a")
+    }
     assert has_component("/u/Library/Caches/x", "Library/Caches") && !has_component("/u/MyLibrary/x", "Library")
 }

@@ -27,6 +27,7 @@ pub fn read(path: str) -> Map<str, str> needs { std.sys.Fs, std.Log } {
 /// False when the change could not be written: the file has the old values.
 priv fn write(path: str, values: Map<str, str>) -> bool needs { std.sys.Fs, std.Log } {
     try {
+        std.sys.Fs.make_dir_all(nl.paths.dirname(path).to_owned())?
         std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(values)).view_of())?
         true
     } catch {
@@ -59,7 +60,6 @@ pub layer nl.kv.Store.File(path: str): nl.kv.Store needs { std.sys.Fs, std.Log }
 
 test "what the app keeps is there at the next launch, and a damaged file starts empty" {
     provide { std.sys.MemFs, std.Log.Null } {
-        std.sys.Fs.make_dir_all("/d")?
         provide { nl.kv.Store.File("/d/kv.json") } {
             assert nl.kv.Store.get("a") is .None
             assert nl.kv.Store.set("a", "1\n\"é") && nl.kv.Store.set("b", "2")

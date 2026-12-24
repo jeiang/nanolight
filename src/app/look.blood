@@ -35,7 +35,7 @@ pub fn read() -> Option<Look> needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 }
 
 priv fn from_file() -> Option<Look> needs { std.sys.Env, std.sys.Fs } {
-    let path = std.path.join(nl.dirs.config_home()?, "nanolight/theme.json")
+    let path = nl.paths.join(nl.dirs.config_home()?, "nanolight/theme.json")
     let bytes = (try std.sys.Fs.read_regular_bounded(path, 4096)).ok()?
     parse(std.text.from_utf8_lossy(bytes.view_of()))
 }

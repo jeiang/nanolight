@@ -41,5 +41,5 @@ pub fn load(candidates: Vec<str>) -> nl.config.Loaded needs { nl.kv.Store, std.s
 priv fn from_folder(dir: str, config: str) -> str needs { std.sys.Fs } {
     if std.path.OsPath.from_str(dir).is_absolute() { return dir.clone() }
     let base = nl.paths.dirname(config).to_owned()
-    std.path.join(std.sys.Fs.resolve(base) ?? base, dir)
+    nl.paths.join(std.sys.Fs.resolve(base) ?? base, dir)
 }

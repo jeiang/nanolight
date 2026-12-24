@@ -4,13 +4,13 @@
 ///
 /// Every shape is a signed distance, so its edge is anti-aliased exactly. This
 /// draws src/icon.png, then the Mac's own sips and iconutil make
-/// src/icon-256.png and macos/AppIcon.icns from it. An unchanged icon changes no
+/// src/app/native/icon-256.png and macos/AppIcon.icns from it. An unchanged icon changes no
 /// file.
 namespace nl.icon
 
 const SIZE: u64 = 1024
 const LARGE: str = "src/icon.png"
-const SMALL: str = "src/icon-256.png"
+const SMALL: str = "src/app/native/icon-256.png"
 const BUNDLED: str = "macos/AppIcon.icns"
 
 const CREAM: [f64; 3] = [240.0, 235.0, 224.0]

@@ -19,7 +19,7 @@ pub fn main() -> u8 {
         if nl.platform.mac() {
             provide { nl.kv.Store.Defaults } { run() }
         } else {
-            provide { nl.kv.Store.File(std.path.join(nl.dirs.data() ?? ".", "kv.json")) } { run() }
+            provide { nl.kv.Store.File(nl.paths.join(nl.dirs.data() ?? ".", "kv.json")) } { run() }
         }
     }
 }

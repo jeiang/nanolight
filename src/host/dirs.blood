@@ -35,17 +35,17 @@ priv fn app_folder(p: Place) -> Option<str> needs { std.sys.Env } {
         .Windows => env(p.windows)
         _ => env(p.xdg)
     }
-    if set is .Some(base) { return .Some(std.path.join(base, APP_NAME)) }
+    if set is .Some(base) { return .Some(nl.paths.join(base, APP_NAME)) }
     let h = home()
     if h.is_empty() { return .None }
-    .Some(std.path.join(std.path.join(h, if nl.platform.mac() { p.mac } else { p.linux }), APP_NAME))
+    .Some(nl.paths.join(nl.paths.join(h, if nl.platform.mac() { p.mac } else { p.linux }), APP_NAME))
 }
 
 /// `XDG_CONFIG_HOME`, else `~/.config`; none without either.
 pub fn config_home() -> Option<str> needs { std.sys.Env } {
     if env("XDG_CONFIG_HOME") is .Some(x) { return .Some(x) }
     let h = home()
-    if h.is_empty() { .None } else { .Some(std.path.join(h, ".config")) }
+    if h.is_empty() { .None } else { .Some(nl.paths.join(h, ".config")) }
 }
 
 /// Where Linux's desktop keeps apps and icons, the user's first.
@@ -54,7 +54,7 @@ pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
     if env("XDG_DATA_HOME") is .Some(d) {
         out.push(d)
     } else if !home().is_empty() {
-        out.push(std.path.join(home(), ".local/share"))
+        out.push(nl.paths.join(home(), ".local/share"))
     }
     let shared = env("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
     for d in shared.split(":") {
@@ -70,8 +70,8 @@ pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
 pub fn config_candidates() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     if std.sys.Env.var("NANOLIGHT_CONFIG") is .Some(p) { out.push(p) }
-    if data() is .Some(d) { out.push(std.path.join(d, "config.toml")) }
-    if config_home() is .Some(c) { out.push(std.path.join(c, "nanolight/config.toml")) }
+    if data() is .Some(d) { out.push(nl.paths.join(d, "config.toml")) }
+    if config_home() is .Some(c) { out.push(nl.paths.join(c, "nanolight/config.toml")) }
     out.push("/etc/nanolight/config.toml")
     out
 }

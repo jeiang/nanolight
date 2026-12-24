@@ -1,4 +1,4 @@
-<p align="center"><img src="src/icon-256.png" alt="Nanolight's icon" width="96" height="96"></p>
+<p align="center"><img src="src/app/native/icon-256.png" alt="Nanolight's icon" width="96" height="96"></p>
 
 <h1 align="center">Nanolight</h1>
 <p align="center"><b>A launcher for the Mac, Windows and Linux, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</b><br>

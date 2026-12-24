@@ -293,7 +293,7 @@ pub fn Store.add(mut s: Store, move item: Item, now: i64) -> bool needs { std.sy
 
 priv fn Store.blob_path(s: Store, e: Entry) -> Option<str> { .Some(join3(s.dir?, BLOBS, e.blob()?)) }
 
-priv fn join3(dir: str, sub: str, name: str) -> str { std.path.join(std.path.join(dir, sub), name) }
+priv fn join3(dir: str, sub: str, name: str) -> str { nl.paths.join(nl.paths.join(dir, sub), name) }
 
 /// False, logged, when the blob was not written.
 priv fn Store.write_blob(s: Store, e: Entry, content: [u8]) -> bool needs { std.sys.Fs, std.Log } {
@@ -328,7 +328,7 @@ priv fn Store.changed(mut s: Store) -> bool needs { std.sys.Fs, std.Log } {
     let .Some(dir) = s.dir else { return true }
     let disk = Disk { entries: s.entries.map({ e => e.to_disk() }) }
     try {
-        std.sys.Fs.write(std.path.join(dir, INDEX), std.bytes.of_str(std.json.encode(disk)))?
+        std.sys.Fs.write(nl.paths.join(dir, INDEX), std.bytes.of_str(std.json.encode(disk)))?
         true
     } catch {
         e => {
@@ -375,10 +375,10 @@ pub fn Store.clear(mut s: Store) -> bool needs { std.sys.Fs, std.Log } {
     s.entries.clear()
     // With no entries, the sweep deletes every blob.
     let gone = s.sweep()
-    if s.dir is .Some(dir) { gone = delete_if_there(std.path.join(dir, "$INDEX.corrupt")) && gone }
+    if s.dir is .Some(dir) { gone = delete_if_there(nl.paths.join(dir, "$INDEX.corrupt")) && gone }
     if !s.changed() && s.dir is .Some(dir) {
         // The old index still names what was copied: it must not stay.
-        gone = delete_if_there(std.path.join(dir, INDEX)) && gone
+        gone = delete_if_there(nl.paths.join(dir, INDEX)) && gone
     }
     gone
 }
@@ -472,7 +472,7 @@ priv fn better(move a: Option<nl.search.Match>, move b: Option<nl.search.Match>)
 /// outlive Clear History). Either way its blobs are left alone.
 pub fn Store.load(mut s: Store, now: i64) needs { std.sys.Fs, std.Log } {
     let .Some(dir) = s.dir else { return }
-    let path = std.path.join(dir, INDEX)
+    let path = nl.paths.join(dir, INDEX)
     let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_INDEX_BYTES)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => { return }
         e => {
@@ -511,7 +511,7 @@ priv fn Store.sweep(s: Store) -> bool needs { std.sys.Fs, std.Log } {
     for e in s.entries {
         if e.blob() is .Some(name) { named.insert(name) }
     }
-    let blobs = std.path.join(dir, BLOBS)
+    let blobs = nl.paths.join(dir, BLOBS)
     delete_in(blobs, { name => !named.contains(name) }) && delete_in(dir, { name => is_temp(name) })
 }
 
@@ -529,7 +529,7 @@ priv fn delete_in(dir: str, which: |str| -> bool) -> bool needs { std.sys.Fs, st
     }
     let gone = true
     for f in list {
-        if which(f.name) { gone = delete_if_there(std.path.join(dir, f.name)) && gone }
+        if which(f.name) { gone = delete_if_there(nl.paths.join(dir, f.name)) && gone }
     }
     gone
 }

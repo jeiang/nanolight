@@ -155,7 +155,7 @@ priv fn pc(version: str, p: Pc) needs { std.sys.Env, std.sys.Fs, std.sys.Process
     let files: Vec<(str, str)> = [(built, p.program.clone())]
     if !nl.platform.windows() {
         files.push(("tools/nanolight.desktop", "nanolight.desktop"))
-        files.push(("src/icon-256.png", "nanolight.png"))
+        files.push(("src/app/native/icon-256.png", "nanolight.png"))
     }
     packed(files, folder, "nanolight-${p.system}.${p.kind}")?
     packed([(debug, p.symbols.clone())], folder, "nanolight-${p.system}-symbols.${p.kind}")?

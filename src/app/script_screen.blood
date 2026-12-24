@@ -336,7 +336,7 @@ priv fn detail(body: nl.raycast.Body, c: nl.palette.Palette, mut v: ui.View<nl.p
         .Output(out) => {
             let lines = out.split("\n")
             let from = std.u64.saturating_sub(lines.len(), MAX_LINES)
-            for i in from..lines.len() { line(mut v, i, lines[i], nl.chrome.Ink { size: 12.5, face: ui.FACE_MONO, color: c.text }) }
+            for i in from..lines.len() { line(mut v, i, nl.text.trim_end(lines[i], "\r"), nl.chrome.Ink { size: 12.5, face: ui.FACE_MONO, color: c.text }) }
         }
         // Markdown as text: the first line a heading.
         .Text(md) => {

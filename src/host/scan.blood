@@ -25,7 +25,7 @@ pub fn walk(root: str, depth: u64, visit: |str, std.sys.DirEntry| -> Step) needs
             }
         }
         for e in entries {
-            let path = std.path.join(folder, e.name)
+            let path = nl.paths.join(folder, e.name)
             if visit(path, e) == .Descend && left > 0 && (e.kind == .Dir || (e.kind == .Symlink && nl.dirs.is_folder(path))) {
                 folders.push((path, left - 1))
             }
@@ -84,7 +84,7 @@ pub fn mac_apps(home: str, extra: Vec<str>) -> Vec<nl.launchers.App> needs { std
     let out: Vec<nl.launchers.App> = []
     for root in MAC_ROOTS { bundles(root, mut out) }
     out.push(bundle(FINDER))
-    if !home.is_empty() { bundles(std.path.join(home, "Applications"), mut out) }
+    if !home.is_empty() { bundles(nl.paths.join(home, "Applications"), mut out) }
     for root in extra { bundles(root, mut out) }
     out
 }
@@ -113,7 +113,7 @@ priv fn bundle(path: str) -> nl.launchers.App {
 /// Snap's), and in `extra`, as the desktop's own menu shows them.
 pub fn linux_apps(extra: Vec<str>) -> Vec<nl.launchers.App> needs { std.sys.Env, std.sys.Fs, std.Log } {
     let out: Vec<nl.launchers.App> = []
-    for dir in nl.dirs.data_dirs() { entries(std.path.join(dir, "applications"), 1, mut out) }
+    for dir in nl.dirs.data_dirs() { entries(nl.paths.join(dir, "applications"), 1, mut out) }
     entries("/var/lib/snapd/desktop/applications", 0, mut out)
     for dir in extra { entries(dir, 1, mut out) }
     out
@@ -223,7 +223,7 @@ pub fn complete(query: str, home: str) -> nl.files.List needs { std.sys.Fs } {
         looked += 1
         if looked > MAX_LOOKED_AT || out.entries.len() == nl.files.MAX_ROWS { break }
         let .Some(m) = t.completes(e.name) else { continue }
-        let path = std.path.join(t.dir, e.name)
+        let path = nl.paths.join(t.dir, e.name)
         if (try nl.dirs.stat(path)).ok() is .Some(s) { out.add(path, s.kind == .Dir, m) }
     }
     out
@@ -247,7 +247,7 @@ priv fn on_path(path: str, program: str) -> bool needs { std.sys.Fs } {
     let win = nl.platform.windows()
     let name = if win { "$program.exe" } else { program.clone() }
     for dir in path.split(if win { ";" } else { ":" }) {
-        if std.path.OsPath.from_str(dir).is_absolute() && runs(std.path.join(dir, name)) { return true }
+        if std.path.OsPath.from_str(dir).is_absolute() && runs(nl.paths.join(dir, name)) { return true }
     }
     false
 }

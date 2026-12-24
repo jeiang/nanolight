@@ -149,7 +149,7 @@ priv fn usable(list: Vec<nl.web.Quicklink>) -> Vec<nl.web.Quicklink> needs { std
 
 /// The clipboard history of the data folder; none without that folder.
 priv fn history(cfg: nl.config.Config, unusable: bool, now: i64) -> Option<nl.clipboard.Store> needs { std.sys.Env, std.sys.Fs, std.Log } {
-    let dir = std.path.join(nl.dirs.data()?, "clipboard")
+    let dir = nl.paths.join(nl.dirs.data()?, "clipboard")
     if (try std.sys.Fs.make_dir_all(nl.paths.dirname(dir).to_owned())).ok() is .None { return .None }
     // Its own alone: what was copied is private.
     std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
@@ -252,7 +252,7 @@ priv fn App.rescan(mut a: App) needs { nl.native.Os, std.sys.Env, std.sys.Fs, st
 
 /// The folder script commands are kept in, made if it isn't there.
 priv fn scripts_folder() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let dir = std.path.join(nl.dirs.data()?, "script-commands")
+    let dir = nl.paths.join(nl.dirs.data()?, "script-commands")
     std.sys.Fs.make_dir_all(dir) ?? ()
     .Some(dir)
 }
@@ -635,7 +635,7 @@ priv fn App.rates_wanted(mut a: App) needs { nl.kv.Store, nl.work.Work, std.sys.
     }
 }
 
-priv fn rates_file() -> Option<str> needs { std.sys.Env } { .Some(std.path.join(nl.dirs.data()?, "rates.json")) }
+priv fn rates_file() -> Option<str> needs { std.sys.Env } { .Some(nl.paths.join(nl.dirs.data()?, "rates.json")) }
 
 priv fn kept_rates() -> Option<nl.rates_table.Rates> needs { std.sys.Env, std.sys.Fs } {
     let bytes = (try std.sys.Fs.read_regular_bounded(rates_file()?, nl.rates_table.MAX_BYTES)).ok()?

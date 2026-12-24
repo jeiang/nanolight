@@ -25,7 +25,7 @@ pub fn set(want: bool) -> bool needs { nl.native.Os, std.sys.Env, std.sys.Fs, st
 
 priv fn linux() -> bool { !nl.platform.mac() && !nl.platform.windows() }
 
-priv fn entry() -> Option<str> needs { std.sys.Env } { .Some(std.path.join(nl.dirs.config_home()?, "autostart/nanolight.desktop")) }
+priv fn entry() -> Option<str> needs { std.sys.Env } { .Some(nl.paths.join(nl.dirs.config_home()?, "autostart/nanolight.desktop")) }
 
 priv fn text(program: str) -> str {
     let name = nl.chrome.APP_NAME

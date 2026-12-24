@@ -66,7 +66,7 @@ priv fn replaceable(bundle: str) -> bool {
 }
 
 priv fn writable(folder: str) -> bool needs { std.sys.Fs } {
-    let probe = std.path.join(folder, ".nanolight-update-probe")
+    let probe = nl.paths.join(folder, ".nanolight-update-probe")
     if (try std.sys.Fs.write_atomic(probe, [])).ok() is .None { return false }
     std.sys.Fs.remove(probe) ?? ()
     true
@@ -77,7 +77,7 @@ priv fn clear_aside(program: str) needs { std.sys.Fs } {
     let folder = nl.paths.dirname(program).to_owned()
     let aside = "${nl.paths.basename(program)}.old-"
     for e in std.sys.Fs.list(folder) ?? [] {
-        if e.name.starts_with(aside) { std.sys.Fs.remove(std.path.join(folder, e.name)) ?? () }
+        if e.name.starts_with(aside) { std.sys.Fs.remove(nl.paths.join(folder, e.name)) ?? () }
     }
 }
 
@@ -92,13 +92,13 @@ pub fn fetch(copy: Copy, baseline: str) -> Staged needs { std.sys.Fs, std.sys.Pr
     let name = asset()
     let .Some(release) = nl.release.parse_manifest(manifest, name) else { fail .Failed("the manifest is not one") }
     if !nl.release.newer(release.version, baseline) { fail .Current }
-    let dir = std.path.join(std.path.join(copy.cache, "updates"), release.version)
+    let dir = nl.paths.join(nl.paths.join(copy.cache, "updates"), release.version)
     std.sys.Fs.remove_tree(dir) ?? ()
     // What failed a check isn't kept.
     errdefer { std.sys.Fs.remove_tree(dir) ?? () }
-    let unpacked = std.path.join(dir, "unpacked")
+    let unpacked = nl.paths.join(dir, "unpacked")
     if (try std.sys.Fs.make_dir_all(unpacked)).ok() is .None { fail .Failed("no room in the cache folder") }
-    let archive = std.path.join(dir, name)
+    let archive = nl.paths.join(dir, name)
     // From the release of that version, not "latest": it can't change underfoot.
     let from = if copy.feed.starts_with("https://github.com/") {
         "https://github.com/${nl.release.REPO}/releases/download/v${release.version}/$name"
@@ -118,7 +118,7 @@ pub fn fetch(copy: Copy, baseline: str) -> Staged needs { std.sys.Fs, std.sys.Pr
 
 priv fn unpack_bundle(copy: Copy, archive: str, to: str) -> str needs { std.sys.Process } fails { NoUpdate } {
     let _ = said("ditto", ["-x", "-k", archive.clone(), to.clone()])?
-    let staged = std.path.join(to, nl.paths.basename(copy.path).to_owned())
+    let staged = nl.paths.join(to, nl.paths.basename(copy.path).to_owned())
     let _ = said("codesign", ["--verify", "--deep", "--strict", staged.clone()])?
     let ours = team(copy.path)?
     if team(staged)? != ours { fail .Failed("another team signed it") }
@@ -135,7 +135,7 @@ priv fn unpack_program(copy: Copy, archive: str, to: str) -> str needs { std.sys
         let folder = folders[i].clone()
         i += 1
         for e in std.sys.Fs.list(folder) ?? [] {
-            let path = std.path.join(folder, e.name)
+            let path = nl.paths.join(folder, e.name)
             if e.kind == .File && e.name == name { return path }
             if e.kind == .Dir { folders.push(path) }
         }
@@ -216,7 +216,7 @@ pub fn install(copy: Copy, staged: Staged) -> bool needs { std.sys.Fs, std.sys.P
         std.Log.warn("the update could not be put in ${copy.path}")
         return false
     }
-    std.sys.Fs.remove_tree(std.path.join(copy.cache, "updates")) ?? ()
+    std.sys.Fs.remove_tree(nl.paths.join(copy.cache, "updates")) ?? ()
     true
 }
 

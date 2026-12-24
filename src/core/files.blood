@@ -7,10 +7,7 @@ pub const MAX_PATH: u64 = 4096
 
 pub struct Entry { path: str, folder: bool, found: nl.search.Match }
 
-pub fn Entry.name(e: Entry) -> view str {
-    if e.path == "/" { return e.path[..] }
-    e.path[(e.path.rfind("/") ?? 0) + 1..]
-}
+pub fn Entry.name(e: Entry) -> view str { e.path[nl.paths.name_at(e.path)..] }
 
 /// What was found, best first; `exact` when a path typed out exists.
 pub struct List { entries: Vec<Entry> = [], exact: bool = false }
