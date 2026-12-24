@@ -1,0 +1,135 @@
+/// Local query choices and recent use; lifetime counts remain the sync record's own.
+namespace nl.learn
+
+pub const HALF_LIFE: i64 = 1209600
+/// The most uses a recent-use record stands for.
+const MOST: f64 = 32.0
+const MAX_RECENT: u64 = 512
+const MAX_PICKS: u64 = 64
+const QUERY_MAX: u64 = 24
+const PATH_MAX: u64 = 4096
+/// Six bytes per escaped byte, plus room for JSON fields and timestamps.
+const RECORD_MAX: u64 = 6 * (MAX_RECENT * PATH_MAX + MAX_PICKS * (QUERY_MAX + PATH_MAX)) + 128 * (MAX_RECENT + 2 * MAX_PICKS)
+/// What the thing chosen for a query before gains over the rest.
+pub const LEARNED: i32 = 300
+
+/// How many recent uses `warm` stands for at `now`: they halve each `HALF_LIFE`.
+priv fn uses(warm: i64, now: i64) -> f64 {
+    if warm <= 0 { return 0.0 }
+    let elapsed = std.i64.saturating_sub(warm, now).to_f64()
+    std.f64.min(std.f64.exp2(elapsed / HALF_LIFE.to_f64()), MOST)
+}
+
+/// `uses` turned round: the moment `n` uses at `now` are kept as.
+priv fn moment(n: f64, now: i64) -> i64 {
+    if n <= 0.0 { return 0 }
+    let offset = std.f64.log2(std.f64.min(n, MOST)) * HALF_LIFE.to_f64()
+    let at = std.i64.saturating_add(now, std.f64.round(offset).to_i64())
+    if at < 1 { 1 } else { at }
+}
+
+@derive(std.Json)
+pub struct Pick { query: str, path: str }
+@derive(std.Json)
+priv struct Recent { path: str, warm: i64 }
+@derive(std.Json)
+priv struct Record {
+    picks: Vec<Pick> = []
+    recent: Vec<Recent> = []
+    conversions: Vec<nl.convert.Pair> = []
+}
+
+pub struct Learning {
+    recent: Map<str, i64> = Map.new()
+    /// The oldest choice first.
+    picks: Vec<Pick> = []
+    conversions: Vec<nl.convert.Pair> = []
+}
+
+/// How warm `path` is: by its recent uses, else by its lifetime `count`.
+pub fn Learning.warm(l: Learning, path: str, count: u16, now: i64) -> i64 {
+    l.recent.lookup(path) ?? moment(count.to_f64(), now)
+}
+
+/// What recent use adds to `path`'s score.
+pub fn Learning.boost(l: Learning, path: str, count: u16, now: i64) -> i32 {
+    let .Some(w) = l.recent.lookup(path) else { return nl.search.lift(count) }
+    std.f64.min(std.f64.round(uses(w, now) * 25.0), 250.0).to_i32()
+}
+
+pub fn Learning.seed(mut l: Learning, path: str, count: u16, now: i64) {
+    if count > 0 && !l.recent.contains(path) { l.keep(path, moment(count.to_f64(), now)) }
+}
+
+pub fn Learning.opened(mut l: Learning, path: str, now: i64) {
+    l.keep(path, moment(uses(l.recent.lookup(path) ?? 0, now) + 1.0, now))
+}
+
+priv fn Learning.keep(mut l: Learning, path: str, value: i64) {
+    if !valid(path, PATH_MAX) { return }
+    if !l.recent.contains(path) && l.recent.len() == MAX_RECENT {
+        let warm = l.recent.values_view()
+        let oldest: u64 = 0
+        for i in 0..warm.len() {
+            if warm[i] < warm[oldest] { oldest = i }
+        }
+        let key = l.recent.keys_view()[oldest].clone()
+        let _ = l.recent.remove(key)
+    }
+    l.recent.insert(path.clone(), value)
+}
+
+/// `path` was chosen for `query`.
+pub fn Learning.teach(mut l: Learning, query: str, path: str) {
+    let text = nl.text.words(query)
+    if !valid(text, QUERY_MAX) || !valid(path, PATH_MAX) { return }
+    let q = std.text.ascii_lower_str(text.to_owned())
+    l.picks.retain { p => p.query != q }
+    if l.picks.len() == MAX_PICKS { let _ = l.picks.remove(0) ?? Pick { query: "", path: "" } }
+    l.picks.push(Pick { query: q, path: path.clone() })
+}
+
+/// What was chosen for `query`, else last for a longer one it starts.
+pub fn Learning.chosen(l: Learning, query: str) -> Option<str> {
+    let text = nl.text.words(query)
+    if !valid(text, QUERY_MAX) { return .None }
+    let latest: Option<str> = .None
+    for p in l.picks {
+        if std.text.eq_ignore_ascii_case(p.query, text) { return .Some(p.path.clone()) }
+        if nl.text.starts_with_fold(p.query, text) { latest = .Some(p.path.clone()) }
+    }
+    latest
+}
+
+pub fn Learning.converted(mut l: Learning, p: nl.convert.Pair) {
+    let .Some(pair) = nl.convert.pair_names(p.from, p.to) else { return }
+    l.conversions.retain { old => old.from != pair.from }
+    if l.conversions.len() == MAX_PICKS { let _ = l.conversions.remove(0) ?? nl.convert.Pair { from: "", to: "" } }
+    l.conversions.push(pair)
+}
+
+pub fn Learning.encode(l: Learning) -> str {
+    let recent: Vec<Recent> = []
+    l.recent.for_each { path, warm => recent.push(Recent { path: path.clone(), warm }) }
+    std.json.encode(Record { picks: l.picks.clone(), recent, conversions: l.conversions.clone() })
+}
+
+/// Adds what `text` kept to what is learned; a record that isn't one adds nothing.
+pub fn Learning.parse(mut l: Learning, text: str, now: i64) {
+    if text.len() > RECORD_MAX { return }
+    let kept = try { std.json.decode<Record>(text)? } catch { std.json.Bad { .. } => { return } }
+    let newest = moment(MOST, now)
+    for r in kept.recent {
+        if r.warm > 0 { l.keep(r.path, if r.warm < newest { r.warm } else { newest }) }
+    }
+    for p in kept.picks { l.teach(p.query, p.path) }
+    for p in kept.conversions { l.converted(p) }
+}
+
+priv fn valid(text: str, max: u64) -> bool {
+    if text.is_empty() || text.len() > max { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < ' ' || text.byte(i) == 127 { return false }
+    }
+    true
+}

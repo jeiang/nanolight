@@ -1,0 +1,128 @@
+/// Quicklinks: the web searches the panel lists under its other rows
+/// (config.toml's `[[quicklinks]]`, or synced), the addresses they open for
+/// what was typed, and which one is Google's, whose completions go with it.
+namespace nl.web
+
+@derive(Eq, std.Json)
+pub struct Quicklink {
+    name: str
+    /// `{argument}` is where the typed words go, escaped.
+    url: str
+    keyword: str = ""
+}
+
+/// What Nanolight searches with when no quicklinks are set; the first is
+/// the search for what was typed, and Google's suggestions go with Google.
+pub fn default_quicklinks() -> Vec<Quicklink> {
+    [
+        Quicklink { name: "Google", url: "https://www.google.com/search?q={argument}" }
+        Quicklink { name: "DuckDuckGo", url: "https://duckduckgo.com/?q={argument}", keyword: "ddg" }
+        Quicklink { name: "Claude", url: "https://claude.ai/new?q={argument}" }
+        Quicklink { name: "Grok", url: "https://grok.com/?q={argument}" }
+        Quicklink { name: "X", url: "https://x.com/search?f=live&q={argument}" }
+    ]
+}
+
+/// A quicklink opens in a browser or the panel: http and https only.
+pub fn web_url(address: str) -> bool {
+    for scheme in ["http://", "https://"] {
+        if address.len() > scheme.len() && nl.text.starts_with_fold(address, scheme) { return true }
+    }
+    false
+}
+
+/// The quicklink a query addresses by keyword, and where its words start.
+@derive(Copy, Eq)
+pub struct Keyed { ql: u64, arg: u64 }
+
+/// `<keyword> words`, the keyword any case; `query` is trimmed.
+pub fn keyed(links: [Quicklink], query: str) -> Option<Keyed> {
+    for i in 0..links.len() {
+        let k: view str = links[i].keyword
+        if k.is_empty() || query.len() <= k.len() || query.byte(k.len()) != ' ' { continue }
+        if !nl.text.starts_with_fold(query, k) { continue }
+        let arg = k.len()
+        while arg < query.len() && query.byte(arg) == ' ' { arg += 1 }
+        return .Some(Keyed { ql: i, arg })
+    }
+    .None
+}
+
+/// The host of an address: "www.google.com" of "https://www.google.com/search?q=".
+pub fn host(address: str) -> view str {
+    let from: u64 = if (try address.find("://")).ok() is .Some(i) { i + 3 } else { 0 }
+    let to = from
+    while to < address.len() && !nl.text.has_byte("/?#:", address.byte(to)) { to += 1 }
+    address[from..to]
+}
+
+priv fn is_google(address: str) -> bool {
+    let h = std.text.ascii_lower_str(host(address).to_owned())
+    h == "google.com" || (h.len() > 11 && h.ends_with(".google.com"))
+}
+
+/// The first of `listed` whose address is Google's: the one its completions go with.
+pub fn google(listed: [Quicklink]) -> Option<u64> {
+    for i in 0..listed.len() {
+        if is_google(listed[i].url) { return .Some(i) }
+    }
+    .None
+}
+
+/// The longest address opened: a quicklink's with the longest query, each byte
+/// of it escaped, and room for the address round it.
+pub const URL_MAX: u64 = 16384
+
+/// The address `template` opens for `argument`: each `{argument}` is
+/// replaced by it, escaped; a template without one opens as it is. None when
+/// it is longer than `URL_MAX`.
+pub fn url(template: str, argument: str) -> Option<str> {
+    let mark = "{argument}"
+    let out = ""
+    let at: u64 = 0
+    while at <= template.len() {
+        let next = template.find_from(mark, at) ?? template.len()
+        out.push(template[at..next])
+        if next == template.len() { break }
+        nl.text.percent_encode(mut out, nl.text.trim(argument, " "))
+        if out.len() > URL_MAX { return .None }
+        at = next + mark.len()
+    }
+    if out.len() > URL_MAX { .None } else { .Some(out) }
+}
+
+test "queries are escaped into the address" {
+    let cases: Vec<(str, str, str)> = [
+        ("https://x.com/search?f=live&q={argument}", " liquid glass & UI ", "https://x.com/search?f=live&q=liquid%20glass%20%26%20UI"),
+        ("https://claude.ai/new?q={argument}", "what is zig?", "https://claude.ai/new?q=what%20is%20zig%3F"),
+        ("https://example.com/{argument}", "hello world", "https://example.com/hello%20world"),
+        ("https://a/{argument}/{argument}", "zig", "https://a/zig/zig"),
+        ("https://example.com/", "ignored", "https://example.com/"),
+    ]
+    for c in cases { assert url(c.0, c.1) == .Some(c.2.clone()) }
+    assert url("https://x.com/?q={argument}", "é".repeat(URL_MAX / 6 + 1)) is .None
+}
+
+test "only http and https quicklinks are web addresses" {
+    assert web_url("https://x.com/?q={argument}") && web_url("HTTP://a/b")
+    for bad in ["file:///etc/passwd", "javascript:alert(1)", "https://", ""] { assert !web_url(bad) }
+    for q in default_quicklinks() { assert web_url(q.url) }
+}
+
+test "Google is found by its host, any case, a subdomain too" {
+    let links = [
+        Quicklink { name: "Duck", url: "https://duckduckgo.com/?q={argument}" }
+        Quicklink { name: "G", url: "https://www.google.co.uk.example.com/?q={argument}" }
+        Quicklink { name: "Web", url: "https://WWW.Google.com/search?q={argument}" }
+    ]
+    assert google(links) == .Some(2)
+    assert google(links[..2]) is .None
+    assert host("https://www.google.com/search?q=") == "www.google.com"
+    assert host("a.example:80/x") == "a.example"
+}
+
+test "a keyword addresses its quicklink in any case, with words after it" {
+    let links = default_quicklinks()
+    assert keyed(links, "DDG  liquid glass") == .Some(Keyed { ql: 1, arg: 5 })
+    assert keyed(links, "ddg") is .None && keyed(links, "ddgo x") is .None
+}

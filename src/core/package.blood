@@ -1,0 +1,6 @@
+/// What the panel, the server and the tools share: parsing, ranking, math and
+/// the settings. It reads no files, opens no sockets and calls no C.
+Package {
+    name: "nanolight.core"
+    caps: []
+}

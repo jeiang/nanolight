@@ -1,0 +1,463 @@
+/// Math typed into the bar, answered as it's typed: + - * / % ^, × and ÷,
+/// parentheses, pi and e, and sqrt, sin, cos, tan, ln, log, abs. A query
+/// counts as math only with an operator or a function in it, so "42" or
+/// "e" alone stay searches. Math around other text is read here too: `lead`
+/// the math a text starts with, `carry` the operators after a value, both
+/// with numbers grouped by commas ("1,500"), as amounts are written.
+namespace nl.calc
+
+priv enum Stop { Syntax, Domain, Depth }
+
+/// The most values, and the most pending operators and open parentheses,
+/// one expression holds: about 40 levels of nesting. Deeper is not math.
+const STACK_MAX: u64 = 128
+
+@derive(Copy, Eq)
+priv enum Op { Add, Sub, Mul, Div, Rem, Pow }
+
+priv fn Op.precedence(o: Op) -> u8 {
+    match o {
+        .Add | .Sub => 1
+        .Mul | .Div | .Rem => 2
+        .Pow => 3
+    }
+}
+
+/// How an operator is written: in ASCII, and in UTF-8 if it has another form.
+priv struct Spelling { op: Op, ascii: u8, utf8: str = "" }
+
+/// Every operator as written, the one place they are listed: the parser,
+/// `op_len` and `trim_ops` all read it.
+const SPELLINGS: [Spelling; 6] = [
+    Spelling { op: .Pow, ascii: '^' },
+    Spelling { op: .Mul, ascii: '*', utf8: "×" },
+    Spelling { op: .Div, ascii: '/', utf8: "÷" },
+    Spelling { op: .Rem, ascii: '%' },
+    Spelling { op: .Add, ascii: '+' },
+    Spelling { op: .Sub, ascii: '-', utf8: "−" },
+]
+
+/// The length of `w` at byte `at` of `s`, or 0 when another thing is there.
+priv fn spelled(s: str, at: u64, w: Spelling) -> u64 {
+    if at >= s.len() { return 0 }
+    if s.byte(at) == w.ascii { return 1 }
+    if !w.utf8.is_empty() && std.text.matches_at(s, at, w.utf8) { return w.utf8.len() }
+    0
+}
+
+@derive(Copy)
+priv struct Found { op: Op, len: u64 }
+
+/// The operator at byte `at` of `s`, if one is there.
+priv fn op_at(s: str, at: u64) -> Option<Found> {
+    for w in SPELLINGS {
+        let len = spelled(s, at, w)
+        if len > 0 { return .Some(Found { op: w.op, len }) }
+    }
+    .None
+}
+
+/// The length of the operator at byte `at` of `s`, or 0.
+pub fn op_len(s: str, at: u64 = 0) -> u64 {
+    if op_at(s, at) is .Some(found) { found.len } else { 0 }
+}
+
+/// `s` without the operators and spaces it ends with: "2 + 3 *" is "2 + 3".
+/// A `%` stays: it may be a percentage's.
+pub fn trim_ops(s: str) -> view str {
+    let end = s.len()
+    while end > 0 {
+        let cut: u64 = if s.byte(end - 1) == ' ' { 1 } else { op_before(s, end) }
+        if cut == 0 { break }
+        end -= cut
+    }
+    s[..end]
+}
+
+/// The length of the operator that ends at `end`, a `%` aside, or 0.
+priv fn op_before(s: str, end: u64) -> u64 {
+    for w in SPELLINGS {
+        if w.op == .Rem { continue }
+        if s.byte(end - 1) == w.ascii { return 1 }
+        let n = w.utf8.len()
+        if n > 0 && end >= n && std.text.matches_at(s, end - n, w.utf8) { return n }
+    }
+    0
+}
+
+/// How numbers are written: plain math reads "1500", an amount "1,500" too.
+@derive(Copy, Eq)
+priv enum Numbers { Plain, Grouped }
+
+@derive(Copy, Eq)
+priv enum Func { Sqrt, Sin, Cos, Tan, Ln, Log, Abs }
+
+priv fn func_named(name: str) -> Option<Func> {
+    match name {
+        "sqrt" => .Some(.Sqrt)
+        "sin" => .Some(.Sin)
+        "cos" => .Some(.Cos)
+        "tan" => .Some(.Tan)
+        "ln" => .Some(.Ln)
+        "log" => .Some(.Log)
+        "abs" => .Some(.Abs)
+        _ => .None
+    }
+}
+
+/// An opening parenthesis, plain or a function's, and its operand's sign.
+@derive(Copy)
+priv struct Open { func: Option<Func> = .None, negate: bool }
+
+@derive(Copy)
+priv enum Entry { Op(Op), Open(Open) }
+
+priv enum Word { Constant(f64), Func(Func) }
+
+/// A value worked out so far; `percent` when it was written with a `%`.
+@derive(Copy)
+priv struct Value { v: f64, percent: bool = false }
+
+/// Operator precedence with explicit stacks (shunting-yard), evaluated as
+/// it reads. The grammar, loosest first: sums, products (* / %), powers
+/// (right-associative: 2^3^2 is 2^9), and operands, each a run of signs
+/// then a number, a constant, or a parenthesis, plain or a function's.
+priv struct Parser {
+    s: view str
+    numbers: Numbers
+    i: u64 = 0
+    /// An operator or a function was seen: this is math, not a name.
+    math: bool = false
+    values: Vec<Value> = []
+    entries: Vec<Entry> = []
+    /// Open parentheses among `entries`.
+    opens: u64 = 0
+}
+
+/// The byte at the next place that is not a space, or 0 at the end.
+priv fn Parser.peek(mut p: Parser) -> u8 {
+    while p.i < p.s.len() && p.s.byte(p.i) == ' ' { p.i += 1 }
+    if p.i < p.s.len() { p.s.byte(p.i) } else { 0 }
+}
+
+/// Takes the sign that is next: true for a minus, none when there is none.
+priv fn Parser.sign(mut p: Parser) -> Option<bool> {
+    let _ = p.peek()
+    let .Some(found) = op_at(p.s, p.i) else { return .None }
+    if found.op != .Add && found.op != .Sub { return .None }
+    p.i += found.len
+    .Some(found.op == .Sub)
+}
+
+/// The whole expression from `i`, ending before the first thing that
+/// can't continue it; `first`, when given, is its first operand.
+priv fn Parser.expr(mut p: Parser, first: Option<f64>) -> f64 fails { Stop } {
+    if first is .Some(v) { p.push_value(v)? } else { p.operand()? }
+    while p.operator()? { p.operand()? }
+    while (try p.entries.pop()).ok() is .Some(e) {
+        if e is .Op(o) { p.apply(o)? }
+    }
+    p.values[0].v
+}
+
+/// Reads one operand onto `values`, opening any parentheses before it.
+priv fn Parser.operand(mut p: Parser) fails { Stop } {
+    loop {
+        let negate = false
+        while p.sign() is .Some(minus) { negate = negate != minus }
+        let ch = p.peek()
+        if ch == '(' {
+            p.i += 1
+            p.open(Open { negate })?
+            continue
+        }
+        let v: f64 = if std.text.is_ascii_digit(ch) || ch == '.' {
+            p.number()?
+        } else if std.text.is_ascii_alpha(ch) {
+            match p.word()? {
+                .Constant(c) => c
+                .Func(f) => {
+                    p.open(Open { func: .Some(f), negate })?
+                    continue
+                }
+            }
+        } else {
+            fail .Syntax
+        }
+        return p.push_value(if negate { -v } else { v })?
+    }
+}
+
+/// After an operand, closes parentheses until a binary operator (true:
+/// an operand follows) or the end of the expression (false).
+priv fn Parser.operator(mut p: Parser) -> bool fails { Stop } {
+    loop {
+        if p.percent()? { continue }
+        let .Some(o) = p.binary() else {
+            if p.opens == 0 { return false }
+            if p.peek() != ')' { fail .Syntax }
+            p.i += 1
+            p.close()?
+            continue
+        }
+        p.math = true
+        // Apply what binds at least as tightly; powers wait for the right.
+        while p.top_op() is .Some(top) {
+            if top.precedence() < o.precedence() || (top == .Pow && o == .Pow) { break }
+            let _ = p.entries.pop() ?? .Op(top)
+            p.apply(top)?
+        }
+        p.push_entry(.Op(o))?
+        return true
+    }
+}
+
+/// The operator pending last, unless a parenthesis was opened since.
+priv fn Parser.top_op(p: Parser) -> Option<Op> {
+    if p.entries.is_empty() { return .None }
+    match p.entries[p.entries.len() - 1] {
+        .Op(o) => .Some(o)
+        .Open(_) => .None
+    }
+}
+
+priv fn Parser.binary(mut p: Parser) -> Option<Op> {
+    let _ = p.peek()
+    if p.values[p.values.len() - 1].percent && starts_word(p.s[p.i..], "of") {
+        p.i += 2
+        return .Some(.Mul)
+    }
+    let .Some(found) = op_at(p.s, p.i) else { return .None }
+    p.i += found.len
+    .Some(found.op)
+}
+
+/// Takes a `%` that makes the last value a percentage: one with no operand
+/// after it, which would make it the remainder.
+priv fn Parser.percent(mut p: Parser) -> bool fails { Stop } {
+    if p.peek() != '%' { return false }
+    let rest = nl.text.trim_start(p.s[p.i + 1..], " ")
+    if !rest.is_empty() {
+        let end: u64 = 0
+        while end < rest.len() && std.text.is_ascii_alpha(rest.byte(end)) { end += 1 }
+        let name: view str = rest[..end]
+        let c = rest.byte(0)
+        if std.text.is_ascii_digit(c) || c == '.' || c == '(' { return false }
+        if std.text.eq_ignore_ascii_case(name, "pi") || std.text.eq_ignore_ascii_case(name, "e") { return false }
+        if func_named(name) is .Some(_) { return false }
+    }
+    while p.top_op() is .Some(.Pow) {
+        let _ = p.entries.pop() ?? .Op(.Pow)
+        p.apply(.Pow)?
+    }
+    let i = p.values.len() - 1
+    if p.values[i].percent { fail .Syntax }
+    p.values[i] = Value { v: p.values[i].v / 100.0, percent: true }
+    p.i += 1
+    true
+}
+
+priv fn Parser.open(mut p: Parser, o: Open) fails { Stop } {
+    p.push_entry(.Open(o))?
+    p.opens += 1
+}
+
+/// Applies the operators back to the innermost open parenthesis, then
+/// its function and sign.
+priv fn Parser.close(mut p: Parser) fails { Stop } {
+    while (try p.entries.pop()).ok() is .Some(e) {
+        match e {
+            .Op(o) => p.apply(o)?
+            .Open(o) => {
+                p.opens -= 1
+                let i = p.values.len() - 1
+                let v = call(o.func, p.values[i].v)?
+                p.values[i] = Value { v: if o.negate { -v } else { v } }
+                return
+            }
+        }
+    }
+}
+
+priv fn Parser.apply(mut p: Parser, o: Op) fails { Stop } {
+    let last = p.values.len() - 1
+    let a = p.values[last - 1].v
+    let b = p.values[last].v
+    // "50 + 10%" adds a tenth of the 50.
+    let part = if p.values[last].percent { a * b } else { b }
+    let v: f64 = match o {
+        .Add => a + part
+        .Sub => a - part
+        .Mul => a * b
+        .Div => if b == 0.0 { fail .Domain } else { a / b }
+        .Rem => if b == 0.0 { fail .Domain } else { a % b }
+        .Pow => std.f64.pow(a, b)
+    }
+    p.values.truncate(last)
+    p.values[last - 1] = Value { v }
+}
+
+priv fn Parser.push_value(mut p: Parser, v: f64) fails { Stop } {
+    if p.values.len() == STACK_MAX { fail .Depth }
+    p.values.push(Value { v })
+}
+
+priv fn Parser.push_entry(mut p: Parser, e: Entry) fails { Stop } {
+    if p.entries.len() == STACK_MAX { fail .Depth }
+    p.entries.push(e)
+}
+
+priv fn Parser.number(mut p: Parser) -> f64 fails { Stop } {
+    let start = p.i
+    while p.i < p.s.len() && numeric(p.s.byte(p.i), p.numbers) { p.i += 1 }
+    // 1e3, 2.5E-4
+    let exponent = p.exponent_mark()
+    if exponent > 0 {
+        p.i += exponent
+        while p.i < p.s.len() && std.text.is_ascii_digit(p.s.byte(p.i)) { p.i += 1 }
+    }
+    let .Some(v) = read_number(p.s[start..p.i]) else { fail .Syntax }
+    v
+}
+
+/// The length of an exponent's mark ("e", "E-") at `p.i`, when digits follow
+/// it; else 0.
+priv fn Parser.exponent_mark(p: Parser) -> u64 {
+    let digit_at = p.i + 1
+    if digit_at >= p.s.len() || std.text.ascii_lower(p.s.byte(p.i)) != 'e' { return 0 }
+    let c = p.s.byte(digit_at)
+    if std.text.is_ascii_digit(c) { return 1 }
+    if (c != '-' && c != '+') || digit_at + 1 >= p.s.len() { return 0 }
+    if std.text.is_ascii_digit(p.s.byte(digit_at + 1)) { 2 } else { 0 }
+}
+
+/// A constant, or a function name and its opening parenthesis.
+priv fn Parser.word(mut p: Parser) -> Word fails { Stop } {
+    let start = p.i
+    while p.i < p.s.len() && std.text.is_ascii_alpha(p.s.byte(p.i)) { p.i += 1 }
+    let w: view str = p.s[start..p.i]
+    if std.text.eq_ignore_ascii_case(w, "pi") { return .Constant(std.f64.PI) }
+    if std.text.eq_ignore_ascii_case(w, "e") { return .Constant(std.f64.E) }
+    let .Some(f) = func_named(w) else { fail .Syntax }
+    p.math = true
+    if p.peek() != '(' { fail .Syntax }
+    p.i += 1
+    .Func(f)
+}
+
+priv fn numeric(ch: u8, numbers: Numbers) -> bool {
+    std.text.is_ascii_digit(ch) || ch == '.' || ch == '_' || (numbers == .Grouped && ch == ',')
+}
+
+/// The value of digits as written: commas only group them, and an underscore
+/// does between two digits.
+priv fn read_number(text: str) -> Option<f64> {
+    let plain = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ',' { continue }
+        if c == '_' {
+            let between = i > 0 && i + 1 < text.len() && std.text.is_ascii_digit(text.byte(i - 1))
+                && std.text.is_ascii_digit(text.byte(i + 1))
+            if !between { return .None }
+            continue
+        }
+        plain.push_byte(c)
+    }
+    (try std.num.parse_f64(plain)).ok()
+}
+
+/// `x` through a parenthesis' function, if it has one.
+priv fn call(func: Option<Func>, x: f64) -> f64 fails { Stop } {
+    let .Some(f) = func else { return x }
+    match f {
+        .Sqrt => if x < 0.0 { fail .Domain } else { std.f64.sqrt(x) }
+        .Sin => std.f64.sin(x)
+        .Cos => std.f64.cos(x)
+        .Tan => std.f64.tan(x)
+        .Ln => if x <= 0.0 { fail .Domain } else { std.f64.ln(x) }
+        .Log => if x <= 0.0 { fail .Domain } else { std.f64.log10(x) }
+        .Abs => std.f64.abs(x)
+    }
+}
+
+/// The value of `query` if it is math, or none if it isn't math at all.
+/// Math that can't be computed (1/0, a dangling operator) is none too.
+pub fn eval(query: str) -> Option<f64> {
+    let p = Parser { s: nl.text.trim(query, " ="), numbers: .Plain }
+    let .Some(v) = (try p.expr(.None)).ok() else { return .None }
+    if p.peek() != 0 || !p.math || !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+/// The math a text starts with, and what follows it.
+pub struct Lead { value: f64, rest: view str }
+
+/// The math `s` starts with and what follows it: "35 * 7 ttd" is 245,
+/// then "ttd". A plain number counts, and numbers may group thousands with
+/// commas ("1,500"). None when `s` doesn't start with math that computes.
+pub fn lead(s: str) -> Option<Lead> {
+    let p = Parser { s, numbers: .Grouped }
+    let .Some(value) = (try p.expr(.None)).ok() else { return .None }
+    if !std.f64.is_finite(value) { return .None }
+    .Some(Lead { value, rest: s[p.i..] })
+}
+
+/// `v` carried through `ops`, the rest of an expression that `v` begins:
+/// "* 12 + 1" is v * 12 + 1, by the usual precedence; nothing is `v`
+/// itself. None when `ops` isn't that, or the value can't be computed.
+pub fn carry(v: f64, ops: str) -> Option<f64> {
+    let p = Parser { s: ops, numbers: .Grouped }
+    let .Some(x) = (try p.expr(.Some(v))).ok() else { return .None }
+    if p.peek() != 0 || !std.f64.is_finite(x) { return .None }
+    .Some(x)
+}
+
+/// Above this a whole number is written in scientific notation: it is
+/// longer than its plain form (results.blood draws the same bound).
+pub const WHOLE_BELOW: f64 = 1e15
+
+/// The value as the row shows it and the clipboard takes it: whole numbers
+/// with thousands separators ("1,048,576"), others to 10 decimals. When the
+/// grouped form is longer than `room`, both forms are `scientific`, so the
+/// row and what it copies agree.
+pub fn format(v: f64, grouped: bool, room: u64 = 64) -> str {
+    if std.f64.abs(v) < WHOLE_BELOW && v == std.f64.round(v) {
+        let digits = "${v.to_i64()}"
+        let long = group(digits)
+        if long.len() > room { return scientific(v) }
+        return if grouped { long } else { digits }
+    }
+    let s = std.text.fmt_f64_fixed(v, 10)
+    if s.len() > room { return scientific(v) }
+    nl.text.trim_end(nl.text.trim_end(s, "0"), ".").to_owned()
+}
+
+/// Six significant digits, "9.09091e-13", for a value too large or too
+/// small to write out.
+pub fn scientific(v: f64) -> str {
+    let s = std.text.fmt_f64_sci(v, 5)
+    let at = s.find("e") ?? s.len()
+    let out = nl.text.trim_end(nl.text.trim_end(s[..at], "0"), ".").to_owned()
+    let positive = std.text.matches_at(s, at, "e+")
+    if positive { out.push("e") }
+    out.push(s[if positive { at + 2 } else { at }..])
+    out
+}
+
+/// The number `text` ("-1234567.50") with its whole part's thousands
+/// separated ("-1,234,567.50").
+pub fn group(text: str) -> str {
+    let body: view str = if text.starts_with("-") { text[1..] } else { text[..] }
+    let int_end = body.find(".") ?? body.len()
+    let out = if text.starts_with("-") { "-" } else { "" }
+    for i in 0..body.len() {
+        if i < int_end && i > 0 && (int_end - i) % 3 == 0 { out.push(",") }
+        out.push_byte(body.byte(i))
+    }
+    out
+}
+
+priv fn starts_word(s: str, word: str) -> bool {
+    nl.text.starts_with_fold(s, word) && (s.len() == word.len() || !std.text.is_ascii_alnum(s.byte(word.len())))
+}

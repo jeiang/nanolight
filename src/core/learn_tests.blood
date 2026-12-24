@@ -1,0 +1,57 @@
+namespace nl.learn
+
+const NOW: i64 = 1_800_000_000
+
+test "local learning persists by path and rejects malformed data" {
+    let l = Learning {}
+    l.opened("/Calendar", NOW - 60 * 86400)
+    let old = l.boost("/Calendar", 0, NOW)
+    l.opened("/Calendar", NOW)
+    assert l.boost("/Calendar", 0, NOW) > old
+    l.teach(" Ca ", "/Calendar")
+    assert l.chosen("c") == .Some("/Calendar")
+    assert l.chosen("calc") is .None
+    l.converted(nl.convert.Pair { from: "BBD", to: "TTD" })
+    l.converted(nl.convert.Pair { from: "ounces", to: "pounds" })
+    l.converted(nl.convert.Pair { from: "oz", to: "kilograms" })
+    let copy = Learning {}
+    copy.parse(l.encode(), NOW)
+    assert copy.chosen("CA") == .Some("/Calendar")
+    assert copy.boost("/Calendar", 0, NOW) == l.boost("/Calendar", 0, NOW)
+    assert nl.convert.completion("12 bbd to ", copy.conversions) == "ttd"
+    assert nl.convert.completion("12 oz to ", copy.conversions) == "kg"
+    copy.parse(r#"{"conversions":[{"from":"oz","to":"cm"},{"from":"bad\n","to":"usd"}]}"#, NOW)
+    assert copy.conversions.len() == 2
+    copy.parse("{not json}", NOW)
+    assert copy.chosen("ca") == .Some("/Calendar")
+    copy.parse(r#"{"recent":[{"path":"/future","warm":9223372036854775807}],"picks":[{"query":"bad\tkey","path":"/bad"}]}"#, NOW)
+    assert copy.boost("/future", 0, NOW) <= 250
+    assert copy.chosen("bad") is .None
+}
+
+test "a record is bounded, and one at the bound reloads whole" {
+    let l = Learning {}
+    for i in 0..MAX_RECENT + 5 {
+        l.opened("/$i", NOW)
+        l.teach("/$i", "/$i")
+    }
+    assert l.recent.len() == MAX_RECENT && l.picks.len() == MAX_PICKS
+    // Paths of quotes take the most room escaped.
+    for i in 0..MAX_RECENT { l.opened("/$i${"\"".repeat(4000)}", NOW + i.to_i64() + 1) }
+    let large = l.encode()
+    assert large.len() > 256 * 1024
+    let again = Learning {}
+    again.parse(large, NOW)
+    assert again.recent.len() == l.recent.len()
+}
+
+test "the latest target of at most 64 sources is kept" {
+    let l = Learning {}
+    for i in 0..MAX_PICKS + 5 {
+        let code = "a"
+        code.push_byte('a' + (i / 26).to_u8())
+        code.push_byte('a' + (i % 26).to_u8())
+        l.converted(nl.convert.Pair { from: code, to: "usd" })
+    }
+    assert l.conversions.len() == MAX_PICKS
+}

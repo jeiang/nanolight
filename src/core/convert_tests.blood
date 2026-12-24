@@ -1,0 +1,217 @@
+namespace nl.convert
+
+priv fn near(got: f64, want: f64) -> bool { std.f64.abs(got - want) <= std.f64.abs(want) * 1e-9 }
+
+priv fn unit_value(q: str) -> Option<f64> {
+    match answer(q, .None) {
+        .Some(.Unit(u)) => .Some(u.value)
+        _ => .None
+    }
+}
+
+priv fn check_units(cases: [(str, f64)]) needs { std.r#test.Asserts } {
+    for c in cases {
+        let got = unit_value(c.0)
+        let ok = if got is .Some(v) { near(v, c.1) } else { false }
+        std.r#test.assert_eq(c.0, if ok { "ok" } else { "${got ?? 0.0}" }, "ok")
+    }
+}
+
+test "each unit family converts" {
+    check_units([
+        ("10 km to mi", 6.21371192237334), ("1000 ft to m", 304.8), ("1 in to mm", 25.4), ("1 kg to g", 1000.0),
+        ("1 lb to oz", 16.0), ("1 gal to l", 3.785411784), ("2000 ml to l", 2.0), ("1 ha to m2", 10000.0),
+        ("1 acre to sqft", 43560.0), ("10 m/s to km/h", 36.0), ("60 mph to m/s", 26.8224), ("2 h to min", 120.0),
+        ("1 day to s", 86400.0),
+    ])
+}
+
+test "forms and spellings" {
+    check_units([
+        ("10km in miles", 6.21371192237334), ("10 KM TO MI", 6.21371192237334),
+        ("10 Kilometers To Miles", 6.21371192237334), ("1 inch in cm", 2.54), ("1 in in cm", 2.54),
+        ("1 in to cm", 2.54), ("1,500 m to km", 1.5), ("-1 km to m", -1000.0), (".5 km to km", 0.5),
+        ("1 fl oz to ml", 29.5735295625), ("1 floz to ml", 29.5735295625), ("1,500,000 m to km", 1500.0),
+        ("1mi in m", 1609.344), ("  10 km to mi  ", 6.21371192237334),
+    ])
+}
+
+test "temperature has offsets" {
+    let .Some(zero) = unit_value("32 f to c") else { assert false; return }
+    assert std.f64.abs(zero) < 1e-9
+    check_units([
+        ("212 °F to °C", 100.0), ("0 c to k", 273.15), ("0 k to f", -459.67), ("-40 c to f", -40.0), ("98.6 f to c", 37.0),
+    ])
+}
+
+test "data units are decimal or binary by name" {
+    check_units([
+        ("1 kb to b", 1000.0), ("1 kib to b", 1024.0), ("1.5 GiB in MB", 1610.612736), ("1 GiB to MiB", 1024.0),
+        ("1 TB to GB", 1000.0), ("1 tb to tib", 1e12 / 1099511627776.0),
+    ])
+}
+
+test "mixed amounts, pressure and energy stay within their dimensions" {
+    check_units([
+        ("5 ft 3 in to cm", 160.02), ("-5 ft 3 in to cm", -160.02), ("1 h 30 min to min", 90.0),
+        ("1 atm to kPa", 101.325), ("1 bar to hpa", 1000.0), ("1 kWh to J", 3600000.0), ("1 kcal to kJ", 4.184),
+        ("1 kWh to watt-hours", 1000.0), ("1 Wh to watt hour", 1.0), ("200 * 15% km to m", 30000.0),
+        ("50 + 10% km to m", 55000.0),
+    ])
+    for q in ["5 ft 3 kg to cm", "5 ft 3 to cm", "10 c 2 c to f", "5 ft -3 in to cm"] {
+        assert answer(q, .None) is .None
+    }
+}
+
+test "unclear or mismatched names are not conversions" {
+    for q in [
+        "10 m to min", "10 min to m", "10 kg to km", "10 c to kg", "10 km to usd", "10 usd to km",
+        "10 foobar to bar", "10 km to", "10 km mi", "km to mi", "to mi", "10 to mi", "10 km to mi to ft",
+        "safari", "2 + 2", "1 e to c",
+    ] {
+        assert answer(q, .None) is .None
+    }
+}
+
+priv fn check_parse(q: str, amount: f64, from: str, to: str, ops: str) needs { std.r#test.Asserts } {
+    let .Some(p) = parse(q) else { assert false; return }
+    assert p.amount == amount
+    assert p.from == from
+    assert p.to == to
+    assert p.ops == ops
+}
+
+test "the parser splits the amount, the names and the operators after them" {
+    check_parse("  1.5 GiB in MB ", 1.5, "GiB", "MB", "")
+    check_parse("$$20 to eur", 20.0, "$", "eur", "")
+    check_parse("10 fl oz to ml", 10.0, "fl oz", "ml", "")
+    check_parse("35 * 7 ttd to usd", 245.0, "ttd", "usd", "")
+    check_parse("12 ttd to usd * 12", 12.0, "ttd", "usd", "* 12")
+    check_parse("10 m/s to km/h / 2", 10.0, "m/s", "km/h", "/ 2")
+    check_parse("10 km to mi/2", 10.0, "km", "mi", "/2")
+    check_parse("1 cup to fl oz × 2", 1.0, "cup", "fl oz", "× 2")
+    check_parse("$$20 * 3 in eur", 60.0, "$", "eur", "")
+    for q in ["$ to eur", "$$20 eur", "10 km to * 2"] { assert parse(q) is .None }
+}
+
+test "partial conversion targets preserve dimensions, separators and typed prefixes" {
+    let choices = [
+        Pair { from: "cm", to: "in" }, Pair { from: "bbd", to: "ttd" }, Pair { from: "oz", to: "kg" },
+    ]
+    let wanted: Vec<(str, str)> = [
+        ("12cm to", " in"), ("12cm to ", "in"), ("12 CM IN i", "n"), ("12 oz to k", "g"), ("12 BBD to t", "td"),
+        ("(2 + 3) bbd to ", "ttd"), ("5 ft 3 in to c", "m"),
+        ("12cm to in", ""), ("12 oz to kg", ""), ("12 oz to kg *", ""), ("12 oz to / 2", ""), ("12 foobar to", ""),
+        ("12 cm tomorrow", ""), ("safari", ""), ("bbd to", ""), ("12 to", ""),
+    ]
+    for w in wanted { std.r#test.assert_eq(w.0, completion(w.0, choices), w.1) }
+    assert pair_names("cm", "kg") is .None
+    assert pair_names("ttd", "cm") is .None
+    assert pair("5 ft 3 in to centimeters") == .Some(Pair { from: "ft", to: "cm" })
+}
+
+priv fn sample() -> nl.rates_table.Rates {
+    let r = nl.rates_table.Rates { date: "2026-11-03" }
+    r.per_usd.insert("usd", 1.0)
+    r.per_usd.insert("ttd", 6.785)
+    r.per_usd.insert("eur", 0.86)
+    r.per_usd.insert("gbp", 0.75)
+    r.per_usd.insert("jpy", 150.0)
+    r
+}
+
+priv fn money(q: str) -> Money {
+    let table = sample()
+    match move answer(q, .Some(table)) {
+        .Some(.Money(m)) => m
+        _ => Money { amount: 0.0, value: 0.0, rate: 0.0, from: "", to: "", date: "" }
+    }
+}
+
+test "currencies cross through the dollar" {
+    let m = money("100 USD in TTD")
+    assert near(m.value, 678.5) && m.from == "USD"
+    assert format_money(m.value, false) == "678.50"
+    assert rate_line(m) == "1 USD = 6.785 TTD · 2026-11-03"
+    let x = money("100 eur to gbp")
+    assert near(x.value, 100.0 * 0.75 / 0.86) && near(x.rate, 0.75 / 0.86)
+    assert rate_line(x) == "1 EUR = 0.872093 GBP · 2026-11-03"
+    assert near(money("$$100 to €").value, 86.0)
+    assert near(money("100 $ to €").value, 86.0)
+    assert near(money("100 $ in ¥").value, 15000.0)
+    assert near(money("£100 in usd").value, 100.0 / 0.75)
+    let table = sample()
+    assert answer("100 usd to xyz", .Some(table)) is .None
+    assert answer("10 foo to bar", .Some(table)) is .None
+    assert answer("100 usd to ttd", .None) is .Some(.Pending)
+    assert answer("100 usd to km", .None) is .None
+}
+
+test "math around a conversion: the amount before it, the answer after it" {
+    let a = money("35 * 7 ttd to usd")
+    assert a.amount == 245.0 && near(a.value, 245.0 / 6.785) && near(a.rate, 1.0 / 6.785)
+    assert a.from == "TTD" && a.to == "USD"
+    // The rate is still one of `from`: the operators act on the answer.
+    let b = money("12 ttd to usd * 12")
+    assert b.amount == 12.0 && near(b.value, 12.0 * 12.0 / 6.785) && near(b.rate, 1.0 / 6.785)
+    let e = money("$$20 * 3 in eur")
+    assert e.amount == 60.0 && near(e.value, 51.6) && e.from == "USD" && e.to == "EUR"
+    assert near(money("12 ttd to usd * (1 + 1)").value, 24.0 / 6.785)
+    assert near(money("$$100 to € - 6").value, 80.0)
+    let mi: f64 = 6.21371192237334
+    check_units([
+        ("3 * 10 km to mi", 30000.0 / 1609.344), ("10 km to mi / 2", 10000.0 / 1609.344 / 2.0),
+        ("(2 + 3) * 2 km to m", 10000.0), ("(1,500 + 500) m to km", 2.0), ("sqrt(16) km to m", 4000.0),
+        ("-(5 + 5) km to mi", -mi), ("2 * 5 m/s to km/h", 36.0), ("10 km to mi * 2 + 1", 2.0 * mi + 1.0),
+        ("10 km to mi + 1 * 2", mi + 2.0), ("10 km to mi / (1 + 1)", mi / 2.0), ("10 km to mi/2", mi / 2.0),
+        ("10 m/s to km/h / 2", 18.0), ("100 c to f - 32", 180.0), ("1 fl oz to ml × 2", 29.5735295625 * 2.0),
+    ])
+}
+
+test "math that doesn't compute is not a conversion, pending or not" {
+    let table = sample()
+    for q in [
+        "10 km to mi *", "10 km to mi / 0", "10 km to mi * 2 3", "10 km to mi * foo", "10 km to mi * (2",
+        "10 km to mi )", "10 km to mi * 2 in cm", "10 km to * 2", "10 km * 2 to mi", "35 * km to mi",
+        "* 7 km to mi", "(35 * 7 km to mi", "35 * 7) km to mi", "1/0 km to mi", "1e308 * 10 km to mi",
+        "12 ttd to usd *", "12 ttd to usd / 0", "12 ttd * 2 to usd", "$$20 * in eur", "$$20 * 3 eur",
+    ] {
+        assert answer(q, .None) is .None
+        assert answer(q, .Some(table)) is .None
+    }
+    for q in ["35 * 7 ttd to usd", "12 ttd to usd * 12", "$$20 * 3 in eur"] {
+        assert answer(q, .None) is .Some(.Pending)
+    }
+}
+
+priv fn written(q: str, grouped: bool) -> str {
+    match answer(q, .None) {
+        .Some(.Unit(u)) => format_unit(u, grouped)
+        _ => ""
+    }
+}
+
+test "units, money and rates read as people write them" {
+    assert written("1 nm to km", true) == "1e-12 km"
+    assert written("1 b to tib", true) == "9.09495e-13 TiB"
+    assert written("500 m to km", true) == "0.5 km"
+    assert written("1.5 GiB in MB", true) == "1610.612736 MB"
+    assert written("2 km to mm", true) == "2,000,000 mm"
+    assert written("2 km to mm", false) == "2000000 mm"
+    assert format_money(1234567.5, true) == "1,234,567.50"
+    assert format_money(-1234.0, true) == "-1,234.00"
+    assert format_money(999.0, true) == "999.00"
+    assert format_money(0.0, true) == "0.00"
+    assert format_money(0.000123456, true) == "0.000123"
+    assert format_rate(6.785) == "6.785"
+    assert format_rate(1500.0) == "1500"
+    assert format_rate(0.00001) == "0.00001"
+    assert format_rate(1.0) == "1"
+}
+
+test "an amount too long to write out is scientific in the row and the copy" {
+    assert format_money(1e25, true) == "1e25"
+    assert format_money(1e25, false) == "1e25"
+    assert format_rate(1e40) == "1e40"
+    assert written("1e70 km to m", true) == "1e73 m"
+}

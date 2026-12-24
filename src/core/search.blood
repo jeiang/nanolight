@@ -1,0 +1,379 @@
+/// How well a query matches a name, and which of its bytes matched (drawn
+/// brighter in the row).
+/// Case-insensitive (ASCII letters fold). ASCII text is read a byte at a
+/// time, other text a codepoint at a time, by the same code.
+///
+/// Tiers, best first: the whole name, its start, a word's start, the
+/// words' initials ("vsc" for Visual Studio Code), anywhere inside it,
+/// then the letters in order (a subsequence), worse the more they spread,
+/// and last, typos: a name or a word in it that begins like the query but
+/// for a letter or two swapped, wrong, missing or extra ("chorme" for
+/// Chrome, "calandar" for Calendar). Text that isn't all ASCII has the
+/// start, inside and in-order tiers only.
+namespace nl.search
+
+const EXACT: i32 = 1000
+const START: i32 = 900
+const WORD: i32 = 800
+const INITIALS: i32 = 750
+const INSIDE: i32 = 600
+const IN_ORDER: i32 = 300
+const TYPO: i32 = 260
+/// A longer name, or a match further into it, lowers a tier by up to this.
+const MAX_SLACK: i32 = 60
+/// Letters in order: one on a word's start or right after the last one
+/// scores more; a gap before one costs up to `MAX_GAP`.
+const WORD_BONUS: i32 = 12
+const NEXT_BONUS: i32 = 8
+const MAX_GAP: i32 = 20
+/// Each edit a typo needs costs this.
+const TYPO_COST: i32 = 70
+/// A word for a thing (a pane's, a command's) matches a little lower than
+/// its name, and lights nothing in the name shown.
+const KEYWORD_COST: i32 = 40
+
+// The callers' offsets, set against the tiers above: retuning a tier
+// re-ranks what they lift or lower.
+/// Each time a thing was opened lifts it this much, up to
+/// `MAX_LAUNCH_BOOST` (`lift`): one opened often can pass more than two tiers.
+const LAUNCH_BOOST: i32 = 25
+const MAX_LAUNCH_BOOST: i32 = 250
+/// A match through an app's pinyin scores one typo edit under its name's.
+pub const PINYIN_COST: i32 = 70
+/// The app a thing was copied from matches this much under the thing.
+pub const SOURCE_COST: i32 = 100
+
+/// Below this a match is letters in order or a typo: too loose for a
+/// short name that would list under nearly every query (a command, a pane).
+pub const MIN_LOOSE: i32 = 500
+/// `MIN_LOOSE` for a long text: slack and the place a match starts lower
+/// one inside it by up to 2 * `MAX_SLACK`, still kept, with some to spare.
+pub const MIN_LOOSE_LONG: i32 = 450
+/// A path typed out in full: above every tier.
+pub const EXACT_PATH: i32 = 2000
+
+/// What `count` openings add to a match's score.
+pub fn lift(count: u16) -> i32 {
+    let l = count.to_i32() * LAUNCH_BOOST
+    if l < MAX_LAUNCH_BOOST { l } else { MAX_LAUNCH_BOOST }
+}
+
+/// Up to this many matched bytes are kept for highlighting, of a name's first
+/// `HIT_END`.
+const MAX_HITS: u64 = 32
+const HIT_END: u64 = 256
+
+pub struct Match {
+    score: i32
+    /// The bytes of the name the query matched, in order.
+    hits: Vec<u64> = []
+}
+
+priv fn Match.run(points: i32, from: u64, len: u64) -> nl.search.Match {
+    let m = Match { score: points }
+    m.light(from, len)
+    m
+}
+
+/// Past `MAX_HITS`, or a byte past `HIT_END`, is not lit.
+priv fn Match.light(mut m: Match, from: u64, len: u64) {
+    for i in from..from + len {
+        if m.hits.len() < MAX_HITS && i < HIT_END { m.hits.push(i) }
+    }
+}
+
+priv fn capped(n: u64, max: i32) -> i32 { if n < max.to_u64() { n.to_i32() } else { max } }
+
+/// What a long name costs a loose tier (in order, typos).
+priv fn spread(len: u64) -> i32 { capped(len, MAX_SLACK) / 4 }
+
+// ----- characters -----
+
+@derive(Copy)
+priv struct Char { cp: u32, len: u64 }
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+/// The character at byte `i` of `s`, one's start.
+priv fn char_at(s: str, i: u64) -> Char {
+    let b = s.byte(i)
+    if b < 0x80 { return Char { cp: b.to_u32(), len: 1 } }
+    let d = std.text.decode_char(s, i)
+    Char { cp: d.c, len: d.len }
+}
+
+/// Where the character before byte `i > 0` starts.
+priv fn char_before(s: str, i: u64) -> u64 { s.floor_char_boundary(i - 1) }
+
+priv fn fold(cp: u32) -> u32 { if cp >= 'A' && cp <= 'Z' { cp + 32 } else { cp } }
+
+priv fn fold_byte(s: str, i: u64) -> u8 { std.text.ascii_lower(s.byte(i)) }
+
+priv fn is_cjk(cp: u32) -> bool { (cp >= 0x3400 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) }
+
+/// Whether `s` has a CJK ideograph (a name a pinyin key can spell).
+pub fn has_cjk(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = char_at(s, i)
+        if is_cjk(c.cp) { return true }
+        i += c.len
+    }
+    false
+}
+
+priv fn is_separator(cp: u32) -> bool {
+    cp == ' ' || cp == '-' || cp == '_' || cp == '.' || cp == '/' || cp == '('
+}
+
+/// Whether byte `i` of `name` starts a word: the name's start, after a
+/// space or punctuation, a capital after a lowercase letter (FaceTime),
+/// or a CJK ideograph.
+priv fn word_start(name: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let ch = char_at(name, i).cp
+    let prev = char_at(name, char_before(name, i)).cp
+    if is_separator(prev) { return ch != ' ' }
+    if ch < 0x80 && prev < 0x80 {
+        return std.text.is_ascii_upper(ch.to_u8()) && std.text.is_ascii_lower(prev.to_u8())
+    }
+    is_cjk(ch)
+}
+
+/// Whether `needle` is at byte `at` of `hay`, ASCII letters folded.
+priv fn fits_at(hay: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    for i in 0..needle.len() {
+        if fold_byte(hay, at + i) != fold_byte(needle, i) { return false }
+    }
+    true
+}
+
+/// The first whole-character place of `needle` in `hay` at `from` or after.
+priv fn index_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() { return .None }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        if fits_at(hay, i, needle) && hay.is_char_boundary(i) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// ----- scores -----
+
+/// The match of `query` in `name`, or none when its letters aren't all
+/// there in order. Spaces in the query are ignored past its first word.
+pub fn score(query: str, name: str) -> Option<nl.search.Match> {
+    let q = nl.text.trim(query, " ")
+    if q.is_empty() || name.is_empty() { return .None }
+    let ascii = is_ascii(q) && is_ascii(name)
+    let slack = capped(std.u64.saturating_sub(name.len(), q.len()), MAX_SLACK)
+    if fits_at(name, 0, q) {
+        if ascii && q.len() == name.len() { return .Some(Match.run(EXACT, 0, name.len())) }
+        return .Some(Match.run(START - slack, 0, q.len()))
+    }
+    if ascii {
+        // A word's start: "code" in Visual Studio Code.
+        let from: u64 = 0
+        while index_from(name, q, from) is .Some(i) {
+            if word_start(name, i) { return .Some(Match.run(WORD - slack - capped(i, MAX_SLACK), i, q.len())) }
+            from = i + 1
+        }
+        if initials(q, name) is .Some(m) { return .Some(m) }
+    }
+    if index_from(name, q, 0) is .Some(i) {
+        return .Some(Match.run(INSIDE - slack - capped(i, MAX_SLACK), i, q.len()))
+    }
+    if in_order(q, name) is .Some(m) { return .Some(m) }
+    if ascii { typo(q, name) } else { .None }
+}
+
+/// The letters in order anywhere; each one on a word's start or right
+/// after the last scores more, gaps score less.
+priv fn in_order(query: str, name: str) -> Option<nl.search.Match> {
+    let m = Match { score: IN_ORDER }
+    // Where the last letter found starts and ends.
+    let last: Option<(u64, u64)> = .None
+    let qi: u64 = 0
+    let ni: u64 = 0
+    while qi < query.len() {
+        let q = char_at(query, qi)
+        qi += q.len
+        if q.cp == ' ' { continue }
+        let at = ni
+        loop {
+            if at == name.len() { return .None }
+            let c = char_at(name, at)
+            if fold(c.cp) == fold(q.cp) { break }
+            at += c.len
+        }
+        ni = at + char_at(name, at).len
+        if word_start(name, at) { m.score += WORD_BONUS }
+        m.score += match last {
+            .Some((start, end)) => if at == end { NEXT_BONUS } else { -capped(at - start, MAX_GAP) }
+            .None => -capped(at, MAX_GAP)
+        }
+        m.light(at, ni - at)
+        last = .Some((at, ni))
+    }
+    m.score -= spread(name.len())
+    .Some(m)
+}
+
+/// The query as the words' initials, in order, every one of them.
+priv fn initials(query: str, name: str) -> Option<nl.search.Match> {
+    if query.len() < 2 { return .None }
+    let m = Match { score: INITIALS - capped(name.len(), MAX_SLACK) }
+    let q: u64 = 0
+    for i in 0..name.len() {
+        if q == query.len() { break }
+        if word_start(name, i) && fold_byte(name, i) == fold_byte(query, q) {
+            m.light(i, 1)
+            q += 1
+        }
+    }
+    if q < query.len() { .None } else { .Some(m) }
+}
+
+/// The typos a query of this length may have: none under 4 letters (too
+/// many names are a letter from "map"), one, then two from 7.
+priv fn allowed(len: u64) -> u64 { if len < 4 { 0 } else if len < 7 { 1 } else { 2 } }
+
+/// A longer query is not guessed at.
+const MAX_Q: u64 = 32
+/// Only this much of a word is lined up with the query.
+const MAX_N: u64 = 64
+
+/// Edit distances between the query's first i bytes and a word's first
+/// j bytes, row by row (`dist`).
+priv struct Table { cells: Vec<u64>, width: u64 }
+
+priv fn Table.at(t: Table, i: u64, j: u64) -> u64 { t.cells[i * t.width + j] }
+
+/// The query as a misspelt start of the name, or of one of its words: the
+/// fewest edits (a byte put in, left out, changed, or two neighbours
+/// swapped) that make the query some prefix of it, if few enough.
+priv fn typo(query: str, name: str) -> Option<nl.search.Match> {
+    let most = allowed(query.len())
+    if most == 0 || query.len() > MAX_Q { return .None }
+    let errs = most + 1
+    let start: u64 = 0
+    for s in 0..name.len() {
+        if !word_start(name, s) { continue }
+        let (e, _) = fewest(dist(query, name, s), query.len())
+        if e < errs {
+            errs = e
+            start = s
+        }
+    }
+    if errs > most { return .None }
+    let m = Match { score: TYPO - TYPO_COST * errs.to_i32() - spread(name.len()) - capped(start, MAX_GAP) }
+    let lit = lined_up(query, name, start)
+    lit.reverse()
+    for i in lit { m.light(i, 1) }
+    .Some(m)
+}
+
+/// The bytes of `name` that line up with the query's, last first: found by
+/// walking the table back from its best end.
+priv fn lined_up(query: str, name: str, start: u64) -> Vec<u64> {
+    let t = dist(query, name, start)
+    let lit: Vec<u64> = []
+    let i = query.len()
+    let (_, j) = fewest(t, i)
+    while i > 0 && j > 0 {
+        let here = t.at(i, j)
+        if fold_byte(query, i - 1) == fold_byte(name, start + j - 1) && here == t.at(i - 1, j - 1) {
+            lit.push(start + j - 1)
+            i -= 1
+            j -= 1
+        } else if swapped(query, name, start, i, j) && here == t.at(i - 2, j - 2) + 1 {
+            // Both letters are there, the wrong way round: both lit.
+            lit.push(start + j - 1)
+            lit.push(start + j - 2)
+            i -= 2
+            j -= 2
+        } else if here == t.at(i - 1, j - 1) + 1 {
+            i -= 1
+            j -= 1
+        } else if here == t.at(i - 1, j) + 1 {
+            i -= 1
+        } else {
+            j -= 1
+        }
+    }
+    lit
+}
+
+/// Whether the query's two bytes before `i` are the word's two before `j`, swapped.
+priv fn swapped(query: str, name: str, start: u64, i: u64, j: u64) -> bool {
+    i > 1 && j > 1 && fold_byte(query, i - 1) == fold_byte(name, start + j - 2)
+        && fold_byte(query, i - 2) == fold_byte(name, start + j - 1)
+}
+
+/// The edits (optimal string alignment: insert, delete, change, swap
+/// neighbours) between the query and the word at `start` of `name`.
+priv fn dist(query: str, name: str, start: u64) -> Table {
+    let len = std.num.min(name.len() - start, MAX_N)
+    let t = Table { cells: Vec.with_capacity<u64>((query.len() + 1) * (len + 1)), width: len + 1 }
+    for j in 0..=len { t.cells.push(j) }
+    for i in 1..=query.len() {
+        t.cells.push(i)
+        for j in 1..=len {
+            let change: u64 = if fold_byte(query, i - 1) == fold_byte(name, start + j - 1) { 0 } else { 1 }
+            let v = std.num.min(std.num.min(t.at(i - 1, j), t.at(i, j - 1)) + 1, t.at(i - 1, j - 1) + change)
+            if swapped(query, name, start, i, j) { v = std.num.min(v, t.at(i - 2, j - 2) + 1) }
+            t.cells.push(v)
+        }
+    }
+    t
+}
+
+/// The fewest edits from the whole query (`rows` bytes) to any prefix of the
+/// word, and that prefix's length.
+priv fn fewest(t: Table, rows: u64) -> (u64, u64) {
+    let end: u64 = 0
+    for j in 0..t.width {
+        if t.at(rows, j) < t.at(rows, end) { end = j }
+    }
+    (t.at(rows, end), end)
+}
+
+/// A ranked candidate: which one (an index the caller keeps) and its match.
+pub struct Ranked { index: u64, found: Match }
+
+/// The best candidates offered, best first, at most `max` of them. Of
+/// equal scores the one offered first stays first; past the end the worst
+/// falls off.
+pub struct Top { max: u64, out: Vec<Ranked> = [] }
+
+pub fn Top.offer(mut t: Top, move r: Ranked) {
+    let score = r.found.score
+    t.out.push(move r)
+    let at = t.out.len() - 1
+    while at > 0 && t.out[at - 1].found.score < score {
+        t.out.swap(at - 1, at)
+        at -= 1
+    }
+    t.out.truncate(t.max)
+}
+
+/// The match of `query` in `name` or one of its `keywords`, none below
+/// `min` (letters in order and typos are too loose for these).
+pub fn score_named(query: str, name: str, keywords: [str], min: i32) -> Option<nl.search.Match> {
+    let best = score(query, name)
+    if best is .Some(m) && m.score < min { best = .None }
+    for k in keywords {
+        let .Some(m) = score(query, k) else { continue }
+        let via = m.score - KEYWORD_COST
+        let better = if best is .Some(b) { via > b.score } else { true }
+        if m.score >= min && better { best = .Some(Match { score: via }) }
+    }
+    best
+}

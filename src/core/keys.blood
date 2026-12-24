@@ -1,0 +1,203 @@
+/// The key combination that opens the panel, as a value: the key, by where it
+/// is on the keyboard (macOS's virtual key code, which Carbon takes, whatever
+/// the layout), and Carbon's modifier bits, on every OS. A Mac takes any key;
+/// a PC grabs Space with one of four sets of modifiers (`any_key`).
+namespace nl.keys
+
+/// Carbon's modifier bits.
+pub const CMD: u32 = 256
+pub const SHIFT: u32 = 512
+pub const OPTION: u32 = 2048
+pub const CONTROL: u32 = 4096
+const ALL_MODS: u32 = 6912
+
+/// AppKit's modifier flags (`NSEventModifierFlags`).
+pub const NS_SHIFT: u64 = 131072
+pub const NS_CTRL: u64 = 262144
+pub const NS_OPT: u64 = 524288
+pub const NS_CMD: u64 = 1048576
+
+/// macOS's virtual key codes (kVK_*).
+pub const SPACE: u32 = 49
+pub const ESCAPE: u32 = 53
+pub const RETURN: u32 = 36
+pub const KEYPAD_ENTER: u32 = 76
+pub const LEFT_BRACKET: u32 = 33
+/// F1 to F20, in order: the keys that may open the panel alone.
+const FUNCTION_KEYS: [u32; 20] = [
+    122, 120, 99, 118, 96, 97, 98, 100, 101, 109,
+    103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
+]
+
+/// Which function key `code` is (1 for F1).
+pub fn function_key(code: u32) -> Option<u64> {
+    for i in 0..FUNCTION_KEYS.len() {
+        if FUNCTION_KEYS[i] == code { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// Whether any key can open the panel. A Mac's Carbon hot key is any key; a PC
+/// grabs Space with an offered key's modifiers, so there only the four are
+/// offered and kept.
+pub fn any_key() -> bool { std.os.target() is .MacOs }
+
+/// The modifiers held on a PC (Windows, Linux).
+@derive(Copy, Eq)
+pub struct Pc { ctrl: bool = false, alt: bool = false, shift: bool = false }
+
+/// A key that opens the panel. Four are offered; on the Mac any other can
+/// be recorded in Settings.
+@derive(Copy)
+pub struct Choice {
+    code: u32 = 49
+    /// Carbon's modifier bits.
+    mods: u32 = 256
+    /// What the key types, for its name (a recorded key's; 0: by its code).
+    ch: u32 = 0
+}
+
+impl Eq for nl.keys.Choice {
+    fn eq(a: nl.keys.Choice, b: nl.keys.Choice) -> bool { a.code == b.code && a.mods == b.mods }
+}
+
+/// An offered key: the name it is kept and synced by, and the modifiers it
+/// stands for on a PC.
+priv struct Preset { mods: u32, name: str, pc: Pc }
+
+/// The four offered, in their order. The PC's sit where the Mac's do
+/// on a PC keyboard: Alt where ⌘ is (PowerToys Run and KRunner open on
+/// Alt Space).
+const PRESETS: [Preset; 4] = [
+    Preset { mods: CMD, name: "cmd_space", pc: Pc { alt: true } },
+    Preset { mods: OPTION, name: "opt_space", pc: Pc { ctrl: true, alt: true } },
+    Preset { mods: CONTROL, name: "ctrl_space", pc: Pc { ctrl: true } },
+    Preset { mods: OPTION | CMD, name: "opt_cmd_space", pc: Pc { ctrl: true, shift: true } },
+]
+
+pub const ALL: [Choice; 4] = [
+    Choice { mods: CMD }, Choice { mods: OPTION }, Choice { mods: CONTROL }, Choice { mods: OPTION | CMD },
+]
+pub const CMD_SPACE: Choice = Choice { mods: CMD }
+pub const OPT_SPACE: Choice = Choice { mods: OPTION }
+pub const CTRL_SPACE: Choice = Choice { mods: CONTROL }
+
+/// Which of `ALL` it is; none for a recorded key.
+pub fn Choice.preset(c: Choice) -> Option<u64> {
+    for i in 0..ALL.len() {
+        if ALL[i] == c { return .Some(i) }
+    }
+    .None
+}
+
+/// The offered one after it, or before (`back`); from a recorded key, the
+/// first or the last.
+pub fn Choice.step(c: Choice, back: bool) -> Choice {
+    let n = ALL.len()
+    let .Some(i) = c.preset() else { return ALL[if back { n - 1 } else { 0 }] }
+    ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
+}
+
+/// The modifiers held on a PC: an offered key's from its preset;
+/// anything else, by its bits.
+pub fn Choice.pc(c: Choice) -> Pc {
+    if c.preset() is .Some(i) { return PRESETS[i].pc }
+    Pc { ctrl: (c.mods & (CMD | CONTROL)) != 0, alt: (c.mods & OPTION) != 0, shift: (c.mods & SHIFT) != 0 }
+}
+
+/// AppKit's modifier flags, as the system's shortcut table keeps them.
+pub fn Choice.appkit(c: Choice) -> u64 {
+    let f: u64 = 0
+    if (c.mods & CMD) != 0 { f |= NS_CMD }
+    if (c.mods & OPTION) != 0 { f |= NS_OPT }
+    if (c.mods & CONTROL) != 0 { f |= NS_CTRL }
+    if (c.mods & SHIFT) != 0 { f |= NS_SHIFT }
+    f
+}
+
+/// Fit to open the panel: with ⌘, ⌥ or ⌃ (Shift alone would take a
+/// letter from typing everywhere), or a function key by itself.
+pub fn Choice.usable(c: Choice) -> bool {
+    if c.code > 127 || (c.mods & ~ALL_MODS) != 0 { return false }
+    (c.mods & (CMD | OPTION | CONTROL)) != 0 || function_key(c.code) is .Some(_)
+}
+
+/// The longest name `Choice.name` gives, which a synced record carries
+/// (settings.blood).
+pub const NAME_MAX: u64 = 32
+
+/// How it is kept and synced: an offered one's name, else
+/// "key:<code>:<mods>:<char>" (older versions ignore it).
+pub fn Choice.name(c: Choice) -> str {
+    if c.preset() is .Some(i) { return PRESETS[i].name.clone() }
+    "key:${c.code}:${c.mods}:${c.ch}"
+}
+
+/// A kept name, if it is a key this OS can take.
+pub fn Choice.parse(s: str) -> Option<nl.keys.Choice> {
+    for i in 0..PRESETS.len() {
+        if s == PRESETS[i].name { return .Some(ALL[i]) }
+    }
+    let parts = s.split(":")
+    if !any_key() || parts.len() != 4 || parts[0] != "key" { return .None }
+    let c = try {
+        Choice {
+            code: std.num.parse_u32(parts[1])?, mods: std.num.parse_u32(parts[2])?, ch: std.num.parse_u32(parts[3])?
+        }
+    } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    if c.usable() && c.ch < 0x200000 { .Some(c) } else { .None }
+}
+
+/// A key pressed while Settings records one (recorder.blood).
+@derive(Copy)
+pub enum Recorded {
+    Key(Choice)
+    /// Esc by itself: recording stops, the key stays as it was.
+    Cancel
+    /// Not fit to open the panel (`Choice.usable`): it waits for another.
+    Unusable
+}
+
+/// The key event's code, AppKit's modifier flags and the character the
+/// key types without modifiers, as a recorded key.
+pub fn recorded(code: u32, flags: u64, ch: u32) -> Recorded {
+    let mods: u32 = 0
+    if (flags & NS_CMD) != 0 { mods |= CMD }
+    if (flags & NS_OPT) != 0 { mods |= OPTION }
+    if (flags & NS_CTRL) != 0 { mods |= CONTROL }
+    if (flags & NS_SHIFT) != 0 { mods |= SHIFT }
+    if code == ESCAPE && mods == 0 { return .Cancel }
+    // AppKit types the keys that type nothing as private-use characters.
+    let typed = ch > 0x20 && ch != 0x7f && ch < 0xF700
+    let c = Choice { code, mods, ch: if typed { ch } else { 0 } }
+    if c.usable() { .Key(c) } else { .Unusable }
+}
+
+test "any key with ⌘, ⌥ or ⌃ can be recorded and kept" {
+    // ⌥X, as AppKit reports it: X's code, Option's flag, "x".
+    let .Key(x) = recorded(7, NS_OPT, 'x') else { assert false; return }
+    assert x.code == 7 && x.mods == OPTION && x.preset() is .None
+    // Kept as its code, so a layout's letters don't move it.
+    assert x.name() == "key:7:2048:120"
+    // The offered ones keep the names older versions read.
+    assert OPT_SPACE.name() == "opt_space"
+    assert Choice.parse("ctrl_space") == .Some(CTRL_SPACE)
+    // ⇧⌃F5 and F5 by itself are fine; a letter alone or with Shift is not.
+    assert recorded(96, NS_CTRL | NS_SHIFT, 0xF708) is .Key(_)
+    assert recorded(96, 0, 0xF708) is .Key(_)
+    assert recorded(7, 0, 'x') is .Unusable
+    assert recorded(7, NS_SHIFT, 'x') is .Unusable
+    assert recorded(ESCAPE, 0, 0x1b) is .Cancel
+    // Garbled or unusable kept values fall back.
+    for s in ["key:7:0:120", "key:7:2048", "key:7:2048:120:1", "key:a:2048:120", "cmd_spaces"] {
+        assert Choice.parse(s) is .None
+    }
+    assert x.step(false) == CMD_SPACE
+    assert CMD_SPACE.step(true) == ALL[3]
+    assert (Choice { code: 127, mods: ALL_MODS, ch: 0x1fffff }).name().len() <= NAME_MAX
+}
+
+test "a recorded key is read back on the Mac, and only the four on a PC" {
+    let back = Choice.parse("key:7:2048:120")
+    if any_key() { assert back == .Some(Choice { code: 7, mods: OPTION }) } else { assert back is .None }
+}

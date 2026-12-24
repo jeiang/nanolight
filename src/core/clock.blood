@@ -1,0 +1,28 @@
+/// How long ago a moment was, in words.
+namespace nl.clock
+
+const MINUTE: i64 = 60
+const HOUR: i64 = 3600
+const DAY: i64 = 86400
+
+/// "just now", "5 min ago", "3 h ago", "2 d ago" for `secs` elapsed; a
+/// negative span (a clock set back) reads as just now.
+pub fn ago(secs: i64) -> str {
+    if secs < MINUTE {
+        "just now"
+    } else if secs < HOUR {
+        "${secs / MINUTE} min ago"
+    } else if secs < DAY {
+        "${secs / HOUR} h ago"
+    } else {
+        "${secs / DAY} d ago"
+    }
+}
+
+test "how long ago, in words" {
+    assert ago(5) == "just now"
+    assert ago(-30) == "just now"
+    assert ago(190) == "3 min ago"
+    assert ago(7300) == "2 h ago"
+    assert ago(2 * 86400 + 5) == "2 d ago"
+}

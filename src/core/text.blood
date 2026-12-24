@@ -1,0 +1,80 @@
+/// Byte-level text helpers: cutting UTF-8, escaping for URLs.
+namespace nl.text
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+pub fn clip(s: str, max: u64) -> view str {
+    if s.len() <= max { s[..] } else { s[..s.floor_char_boundary(max)] }
+}
+
+/// `s` without the ASCII characters of `cut` at its start.
+pub fn trim_start(s: str, cut: str) -> view str from { s } {
+    let from: u64 = 0
+    while from < s.len() && has_byte(cut, s.byte(from)) { from += 1 }
+    s[from..]
+}
+
+/// `s` without the ASCII characters of `cut` at its end.
+pub fn trim_end(s: str, cut: str) -> view str from { s } {
+    let to = s.len()
+    while to > 0 && has_byte(cut, s.byte(to - 1)) { to -= 1 }
+    s[..to]
+}
+
+/// Where `s` starts and ends without the ASCII characters of `cut` at either end.
+priv fn span(s: str, cut: str) -> (u64, u64) {
+    let from: u64 = 0
+    while from < s.len() && has_byte(cut, s.byte(from)) { from += 1 }
+    let to = s.len()
+    while to > from && has_byte(cut, s.byte(to - 1)) { to -= 1 }
+    (from, to)
+}
+
+/// `s` without the ASCII characters of `cut` at either end.
+pub fn trim(s: str, cut: str) -> view str from { s } {
+    let (from, to) = span(s, cut)
+    s[from..to]
+}
+
+/// The words a query is read as: `s` without the spaces at either end, nor
+/// the tabs and line breaks a paste brings with them.
+pub fn words(s: str) -> view str {
+    let (from, to) = span(s, " \t\r\n")
+    s[from..to]
+}
+
+/// Whether `s` holds the byte `c`.
+pub fn has_byte(s: str, c: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == c { return true }
+    }
+    false
+}
+
+/// Whether `s` starts with `prefix`, ASCII letters in any case.
+pub fn starts_with_fold(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// `s` percent-encoded onto `out`: letters, digits, `-_.~` and the bytes in
+/// `keep` as they are, a space as `+` when `plus` (query values only; a path
+/// needs `%20`), any other byte as `%XX`.
+pub fn percent_encode(mut out: str, s: str, keep: str = "", plus: bool = false) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' && plus {
+            out.push("+")
+        } else if std.text.is_ascii_alnum(c) || has_byte("-_.~", c) || (c < 128 && has_byte(keep, c)) {
+            out.push_byte(c)
+        } else {
+            out.push("%")
+            out.push_byte(HEX.byte((c >> 4).to_u64()))
+            out.push_byte(HEX.byte((c & 15).to_u64()))
+        }
+    }
+}

@@ -1,0 +1,72 @@
+/// A table of currency rates (the JSON of
+/// github.com/fawazahmed0/exchange-api: lowercase codes, each worth of one
+/// USD). Fetching and keeping it is rates.blood's; converting by it,
+/// convert.blood's.
+namespace nl.rates_table
+
+pub const MAX_BYTES: u64 = 512 * 1024
+
+/// Currency rates, each worth of one USD, by lowercase three-letter code.
+pub struct Rates {
+    per_usd: Map<str, f64> = Map.new()
+    /// YYYY-MM-DD, the day the table is for.
+    date: str
+}
+
+/// The table in `body` (`{"date":"2026-11-03","usd":{"eur":0.86,…}}`),
+/// or none if it isn't one. Names other than three letters are left out.
+pub fn Rates.parse(body: str) -> Option<nl.rates_table.Rates> {
+    if body.len() > MAX_BYTES { return .None }
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => { return .None } }
+    let .Some(day) = doc.root().get("date") else { return .None }
+    let .Some(table) = doc.root().get("usd") else { return .None }
+    let .Some(date) = day.as_str() else { return .None }
+    if !is_date(date) || !table.is_object() { return .None }
+    let r = Rates { date }
+    let fields = table.fields()
+    while fields.next(table) is .Some(f) {
+        let .Some(key) = lower_code(f.key_str()) else { continue }
+        let .Some(x) = f.value.as_f64() else { continue }
+        if x > 0.0 && std.f64.is_finite(x) { r.per_usd.insert(key, x) }
+    }
+    if r.per_usd.len() == 0 { .None } else { .Some(r) }
+}
+
+/// Lowercase code `code`'s worth of one USD, if the table has it.
+pub fn Rates.of(r: nl.rates_table.Rates, code: str) -> Option<f64> { r.per_usd.lookup(code) }
+
+priv fn is_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    for i in 0..10u64 {
+        let c = s.byte(i)
+        let fits = if i == 4 || i == 7 { c == '-' } else { std.text.is_ascii_digit(c) }
+        if !fits { return false }
+    }
+    true
+}
+
+/// `name` lowercased when it is three letters.
+pub fn lower_code(name: str) -> Option<str> {
+    if name.len() != 3 { return .None }
+    for i in 0..3u64 {
+        if !std.text.is_ascii_alpha(name.byte(i)) { return .None }
+    }
+    .Some(std.text.ascii_lower_str(name))
+}
+
+test "rates read the fetched table" {
+    let sample = """
+        {"date":"2026-11-03","usd":{"1inch":1.2,"usd":1,"TTD":6.785,"zzz":0,"bad":"x"}}
+        """
+    let .Some(r) = Rates.parse(sample) else { assert false; return }
+    assert r.date == "2026-11-03"
+    assert r.of("ttd") == .Some(6.785)
+    assert r.of("usd") == .Some(1.0)
+    assert r.of("1inch") == .None && r.of("zzz") == .None && r.of("bad") == .None
+    for bad in [
+        "", "<html>", "[]", r#"{"usd":{"eur":1}}"#, r#"{"date":"2026-11-03"}"#,
+        r#"{"date":"tomorrow!!","usd":{"eur":1}}"#, r#"{"date":"2026-11-03","usd":{}}"#,
+    ] {
+        assert Rates.parse(bad) is .None
+    }
+}

@@ -1,0 +1,66 @@
+namespace nl.search
+
+priv fn points(query: str, name: str) -> i32 {
+    if score(query, name) is .Some(m) { m.score } else { 0 }
+}
+
+priv fn lit(query: str, name: str) -> str {
+    let out = ""
+    if score(query, name) is .Some(m) {
+        for h in m.hits { out.push("$h ") }
+    }
+    out
+}
+
+test "the tiers rank as they should" {
+    let code = "Visual Studio Code"
+    assert points("safari", "Safari") == 1000
+    assert points("saf", "Safari") == 897
+    let falling = [points("saf", "Safari"), points("code", code), points("vsc", code), points("tudi", code), points("vsco", code), 0]
+    for i in 1..falling.len() { assert falling[i - 1] > falling[i] }
+    assert score("xyz", "Safari") is .None && score("", "Safari") is .None
+}
+
+test "initials and capitals start words, and a subsequence lights what it took" {
+    assert lit("ft", "FaceTime") == "0 4 "
+    assert lit("ss", "System Settings") == "0 7 "
+    assert lit("sfr", "Safari") == "0 2 4 "
+}
+
+test "typos still find the app, below every exact match" {
+    // Swapped, changed, extra, and two wrong in a long word.
+    for c in [("chorme", "Google Chrome"), ("notse", "Notes"), ("safaro", "Safari"), ("safarii", "Safari"),
+        ("calandr", "Calendar"), ("sistem", "System Settings")] {
+        assert score(c.0, c.1) is .Some(_)
+    }
+    // The word it misspells is the one lit: "Chrome", not "Google".
+    assert lit("chorme", "Google Chrome") == "7 8 9 10 11 12 "
+    assert points("notse", "Notes") < points("nts", "Notes")
+    // Too far, or too short to guess at.
+    for c in [("zebra", "Safari"), ("sax", "Safari"), ("mapz", "Mail")] { assert score(c.0, c.1) is .None }
+}
+
+test "unicode display names match by prefix and subsequence" {
+    for q in ["微信", "微", "信"] { assert score(q, "微信") is .Some(_) }
+    assert score("wx", "微信") is .None
+    assert has_cjk("QQ 音乐") && !has_cjk("Café")
+}
+
+test "top keeps at most its room, best first, the first of equals first" {
+    let top = Top { max: 3 }
+    let scores: Vec<i32> = [5, 9, 5, 1, 9, 7, 5]
+    for i in 0..scores.len() { top.offer(Ranked { index: i, found: Match { score: scores[i] } }) }
+    assert [r.index for r in top.out] == [1, 4, 5]
+    let none = Top { max: 0 }
+    none.offer(Ranked { index: 0, found: Match { score: 1 } })
+    assert none.out.is_empty()
+}
+
+test "a keyword matches under the name and lights nothing; loose letters miss" {
+    let words = ["wireless"]
+    let .Some(name) = score_named("blue", "Bluetooth", words, MIN_LOOSE) else { assert false; return }
+    assert name.hits.len() == 4
+    let .Some(k) = score_named("wireless", "Network", words, MIN_LOOSE) else { assert false; return }
+    assert k.score == EXACT - KEYWORD_COST && k.hits.is_empty()
+    assert score_named("sfr", "Safari", [], MIN_LOOSE) is .None
+}

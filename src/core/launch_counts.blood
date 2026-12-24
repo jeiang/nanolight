@@ -1,0 +1,115 @@
+/// How often each thing the panel opens by name was opened (apps, script
+/// commands, panes, system commands, files), as this machine keeps it
+/// (`Counts`) and a synced record carries the apps' and scripts'
+/// (settings.blood): one cap and one order for both.
+namespace nl.launch_counts
+
+/// At most this many counts are kept: the most opened.
+pub const MAX: u64 = 512
+
+/// A count, by key: an app's or a file's path (or, in older rows, an app's
+/// name), a script command's key, a pane's address, a system command's key.
+pub struct Launch { key: str, count: u16 }
+
+/// Most opened first; of equals, the earlier key: the same order every run.
+pub fn order(a_key: str, a_count: u16, b_key: str, b_count: u16) -> Ordering {
+    if a_count != b_count { b_count.cmp(a_count) } else { a_key.cmp(b_key) }
+}
+
+/// This machine's counts by key: what is listed and was opened, and what a
+/// scan did not find (a volume not mounted), so no count is lost.
+pub struct Counts { map: Map<str, u16> = Map.new() }
+
+pub fn Counts.of(c: Counts, key: str) -> u16 { c.map.lookup(key) ?? 0 }
+
+/// Counts an opening of `key`.
+pub fn Counts.bump(mut c: Counts, key: str) {
+    let n = c.of(key)
+    if n < std.u16.MAX { c.map.insert(key.clone(), n + 1) }
+}
+
+/// `key`'s count, at least `count` (another machine's).
+pub fn Counts.raise(mut c: Counts, key: str, count: u16) {
+    if count > c.of(key) { c.map.insert(key.clone(), count) }
+}
+
+/// `name`'s count, kept by an older row, is `key`'s from now on.
+pub fn Counts.rename(mut c: Counts, name: str, key: str) {
+    if name == key { return }
+    let .Some(count) = c.map.remove(name) else { return }
+    if !c.map.contains(key) { c.map.insert(key.clone(), count) }
+}
+
+/// The counts in `text`, as `encode` writes them. Past `MAX`, a count only
+/// replaces the least opened, if it beats it; a count that is not a number
+/// is logged and passed over.
+pub fn Counts.parse(text: str) -> nl.launch_counts.Counts needs { std.Log } {
+    let c = Counts {}
+    for line in text.split("\n") {
+        let .Some(tab) = (try line.find("\t")).ok() else { continue }
+        let key: view str = line[..tab]
+        let .Some(count) = (try std.num.parse_u16(line[tab + 1..])).ok() else {
+            std.Log.warn("nanolight: launch count of $key not read")
+            continue
+        }
+        if count == 0 || (c.map.len() >= MAX && !c.map.contains(key) && !c.drop_least(count)) { continue }
+        c.map.insert(key.to_owned(), count)
+    }
+    c
+}
+
+/// Makes room for a count of `count` by dropping the least opened, if it
+/// is opened less; false when it is not.
+priv fn Counts.drop_least(mut c: Counts, count: u16) -> bool {
+    let least: u64 = 0
+    let values = c.map.values_view()
+    for i in 0..values.len() {
+        if values[i] < values[least] { least = i }
+    }
+    if values[least] >= count { return false }
+    let key = c.map.keys_view()[least].clone()
+    let _ = c.map.remove(key)
+    true
+}
+
+/// The `MAX` most opened, a line each ("key\tcount").
+pub fn Counts.encode(c: Counts) -> str {
+    let list: Vec<Launch> = []
+    c.map.for_each { key, count => if count > 0 { list.push(Launch { key: key.clone(), count }) } }
+    list.sort_by { a, b => order(a.key, a.count, b.key, b.count) }
+    list.truncate(MAX)
+    let out = ""
+    for l in list { out.push("${l.key}\t${l.count}\n") }
+    out
+}
+
+test "counts are kept by key, raised by another machine's, and renamed once" {
+    provide { std.Log.Null } {
+        // An older row, by name: the app's path takes its count.
+        let c = Counts.parse("Mail\t3\nbad\tmany\n")
+        c.rename("Mail", "/Applications/Mail.app")
+        assert c.of("/Applications/Mail.app") == 3 && c.of("Mail") == 0 && c.of("bad") == 0
+        c.bump("/Applications/Safari.app")
+        c.bump("/Applications/Safari.app")
+        c.raise("/Applications/Safari.app", 1)
+        assert c.of("/Applications/Safari.app") == 2
+        c.raise("script:/s/hi.sh", 5)
+        assert c.encode() == "script:/s/hi.sh\t5\n/Applications/Mail.app\t3\n/Applications/Safari.app\t2\n"
+    }
+}
+
+test "past the cap, the least opened counts are dropped" {
+    provide { std.Log.Null } {
+        // More stored than kept, least opened first (an order `encode` never writes).
+        let text = ""
+        for i in 0..MAX + 10 { text.push("/gone/${i}.app\t${i + 1}\n") }
+        let c = Counts.parse(text)
+        assert c.map.len() == MAX
+        for v in c.map.values_view() { assert v > 10 }
+        // Safari, opened once, is the least opened of all: it is the one left out.
+        c.bump("/Applications/Safari.app")
+        let kept = c.encode()
+        assert kept.count("\n") == MAX && !kept.contains("Safari")
+        assert kept.starts_with("/gone/${MAX + 9}.app\t${MAX + 10}\n")
+    }
+}

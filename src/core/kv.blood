@@ -1,0 +1,28 @@
+/// Small values kept between launches, string keys to string values: on the
+/// Mac the app's NSUserDefaults, elsewhere a file in its data folder.
+namespace nl.kv
+
+pub shareable service Store {
+    fn get(key: str) -> Option<str>;
+    /// False when the value could not be kept.
+    fn set(key: str, value: str) -> bool;
+    fn remove(key: str);
+}
+
+/// Lasts as long as its `provide`: tests, and runs that are no one's.
+pub layer Store.Memory: Store {
+    let state: Shared<Mutex<Map<str, str>>> = Shared.new_mutex<Map<str, str>>(Map.new())
+    fn get(key: str) -> Option<str> { state.with_mutex { m => m.lookup(key) } }
+    fn set(key: str, value: str) -> bool {
+        state.with_mutex { m => m.insert(key.clone(), value.clone()) }
+        true
+    }
+    fn remove(key: str) { state.with_mutex { m => { let _ = m.remove(key) } } }
+}
+
+/// Keeps nothing: every write fails.
+pub layer Store.Broken: Store {
+    fn get(key: str) -> Option<str> { .None }
+    fn set(key: str, value: str) -> bool { false }
+    fn remove(key: str) {}
+}

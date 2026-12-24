@@ -1,0 +1,479 @@
+/// Conversions typed into the bar: "10 km to mi", "32 f in c", "1.5 GiB to
+/// MB", "100 usd to ttd", "$20 in eur", with math around them: "35 * 7 ttd
+/// to usd" converts 245 TTD, "10 km to mi / 2" halves the miles. All of it
+/// is pure parsing; calc.blood works out the math. Money is converted by
+/// the table `answer` is handed (rates_table.blood).
+namespace nl.convert
+
+@derive(Copy, Eq)
+priv enum Family { Length, Mass, Temperature, Volume, Area, Speed, Data, Time, Pressure, Energy }
+
+/// `names` are comma-separated, matched in any case; the first is shown. A value in
+/// the family's base unit is `v * scale + offset`.
+priv struct Unit { family: Family, names: str, scale: f64, offset: f64 = 0.0 }
+
+const UNITS: [Unit; 74] = [
+    Unit { family: .Length, names: "m,meter,meters,metre,metres", scale: 1.0 },
+    Unit { family: .Length, names: "km,kilometer,kilometers,kilometre,kilometres", scale: 1000.0 },
+    Unit { family: .Length, names: "cm,centimeter,centimeters,centimetre,centimetres", scale: 0.01 },
+    Unit { family: .Length, names: "mm,millimeter,millimeters,millimetre,millimetres", scale: 0.001 },
+    Unit { family: .Length, names: "um,µm,micron,microns,micrometer,micrometers", scale: 1e-6 },
+    Unit { family: .Length, names: "nm,nanometer,nanometers", scale: 1e-9 },
+    Unit { family: .Length, names: "mi,mile,miles", scale: 1609.344 },
+    Unit { family: .Length, names: "yd,yds,yard,yards", scale: 0.9144 },
+    Unit { family: .Length, names: "ft,foot,feet", scale: 0.3048 },
+    Unit { family: .Length, names: "in,inch,inches", scale: 0.0254 },
+    Unit { family: .Mass, names: "kg,kilogram,kilograms,kilo,kilos", scale: 1.0 },
+    Unit { family: .Mass, names: "g,gram,grams", scale: 0.001 },
+    Unit { family: .Mass, names: "mg,milligram,milligrams", scale: 1e-6 },
+    Unit { family: .Mass, names: "lb,lbs,pound,pounds", scale: 0.45359237 },
+    Unit { family: .Mass, names: "oz,ounce,ounces", scale: 0.028349523125 },
+    Unit { family: .Mass, names: "st,stone,stones", scale: 6.35029318 },
+    Unit { family: .Mass, names: "t,tonne,tonnes", scale: 1000.0 },
+    Unit { family: .Mass, names: "ton,tons", scale: 907.18474 },
+    Unit { family: .Temperature, names: "°C,c,celsius", scale: 1.0 },
+    Unit { family: .Temperature, names: "°F,f,fahrenheit", scale: 5.0 / 9.0, offset: -160.0 / 9.0 },
+    Unit { family: .Temperature, names: "K,kelvin", scale: 1.0, offset: -273.15 },
+    Unit { family: .Volume, names: "L,liter,liters,litre,litres", scale: 1.0 },
+    Unit { family: .Volume, names: "mL,milliliter,milliliters,millilitre,millilitres", scale: 0.001 },
+    Unit { family: .Volume, names: "gal,gallon,gallons", scale: 3.785411784 },
+    Unit { family: .Volume, names: "qt,quart,quarts", scale: 0.946352946 },
+    Unit { family: .Volume, names: "pt,pint,pints", scale: 0.473176473 },
+    Unit { family: .Volume, names: "cup,cups", scale: 0.2365882365 },
+    Unit { family: .Volume, names: "floz,fl oz,fluid ounce,fluid ounces", scale: 0.0295735295625 },
+    Unit { family: .Volume, names: "tbsp,tablespoon,tablespoons", scale: 0.01478676478125 },
+    Unit { family: .Volume, names: "tsp,teaspoon,teaspoons", scale: 0.00492892159375 },
+    Unit { family: .Area, names: "m2,m²,sqm,square meter,square meters,square metre,square metres", scale: 1.0 },
+    Unit { family: .Area, names: "km2,km²,sqkm,square kilometer,square kilometers", scale: 1e6 },
+    Unit { family: .Area, names: "cm2,cm²,sqcm", scale: 1e-4 },
+    Unit { family: .Area, names: "ha,hectare,hectares", scale: 1e4 },
+    Unit { family: .Area, names: "acre,acres", scale: 4046.8564224 },
+    Unit { family: .Area, names: "ft2,ft²,sqft,square foot,square feet", scale: 0.09290304 },
+    Unit { family: .Area, names: "yd2,yd²,sqyd", scale: 0.83612736 },
+    Unit { family: .Area, names: "mi2,mi²,sqmi,square mile,square miles", scale: 2589988.110336 },
+    Unit { family: .Speed, names: "m/s,mps", scale: 1.0 },
+    Unit { family: .Speed, names: "km/h,kmh,kph,kmph", scale: 1.0 / 3.6 },
+    Unit { family: .Speed, names: "mph,mi/h", scale: 0.44704 },
+    Unit { family: .Speed, names: "kn,kt,knot,knots", scale: 1852.0 / 3600.0 },
+    Unit { family: .Speed, names: "ft/s,fps", scale: 0.3048 },
+    Unit { family: .Data, names: "B,byte,bytes", scale: 1.0 },
+    Unit { family: .Data, names: "KB,kilobyte,kilobytes", scale: 1e3 },
+    Unit { family: .Data, names: "MB,megabyte,megabytes", scale: 1e6 },
+    Unit { family: .Data, names: "GB,gigabyte,gigabytes", scale: 1e9 },
+    Unit { family: .Data, names: "TB,terabyte,terabytes", scale: 1e12 },
+    Unit { family: .Data, names: "KiB,kibibyte,kibibytes", scale: 1024.0 },
+    Unit { family: .Data, names: "MiB,mebibyte,mebibytes", scale: 1048576.0 },
+    Unit { family: .Data, names: "GiB,gibibyte,gibibytes", scale: 1073741824.0 },
+    Unit { family: .Data, names: "TiB,tebibyte,tebibytes", scale: 1099511627776.0 },
+    Unit { family: .Time, names: "s,sec,secs,second,seconds", scale: 1.0 },
+    Unit { family: .Time, names: "ms,msec,millisecond,milliseconds", scale: 0.001 },
+    Unit { family: .Time, names: "min,mins,minute,minutes", scale: 60.0 },
+    Unit { family: .Time, names: "h,hr,hrs,hour,hours", scale: 3600.0 },
+    Unit { family: .Time, names: "d,day,days", scale: 86400.0 },
+    Unit { family: .Time, names: "wk,week,weeks", scale: 7.0 * 86400.0 },
+    Unit { family: .Time, names: "mo,month,months", scale: 2629746.0 },
+    Unit { family: .Time, names: "y,yr,yrs,year,years", scale: 31556952.0 },
+    Unit { family: .Pressure, names: "Pa,pascal,pascals", scale: 1.0 },
+    Unit { family: .Pressure, names: "hPa,mbar,hectopascal,hectopascals,millibar", scale: 100.0 },
+    Unit { family: .Pressure, names: "kPa,kilopascal,kilopascals", scale: 1000.0 },
+    Unit { family: .Pressure, names: "bar,bars", scale: 100_000.0 },
+    Unit { family: .Pressure, names: "atm,atmosphere,atmospheres", scale: 101_325.0 },
+    Unit { family: .Pressure, names: "psi", scale: 0.45359237 * 9.80665 / 0.00064516 },
+    Unit { family: .Pressure, names: "mmHg", scale: 133.322387415 },
+    Unit { family: .Energy, names: "J,joule,joules", scale: 1.0 },
+    Unit { family: .Energy, names: "kJ,kilojoule,kilojoules", scale: 1000.0 },
+    Unit { family: .Energy, names: "cal,calorie,calories", scale: 4.184 },
+    Unit { family: .Energy, names: "kcal,kilocalorie,kilocalories", scale: 4184.0 },
+    Unit { family: .Energy, names: "Wh,watt-hour,watt-hours,watt hour,watt hours", scale: 3600.0 },
+    Unit { family: .Energy, names: "kWh,kilowatt-hour,kilowatt-hours,kilowatt hour,kilowatt hours", scale: 3_600_000.0 },
+    Unit { family: .Energy, names: "BTU,british thermal unit,british thermal units", scale: 1055.05585262 },
+]
+
+/// The first of comma-separated `names`: the one shown.
+priv fn first(names: str) -> view str { names[..names.find(",") ?? names.len()] }
+
+/// Where the name that starts at `at` ends among the comma-separated `names`.
+priv fn name_end(names: str, at: u64) -> u64 { names.find_from(",", at) ?? names.len() }
+
+/// The unit called `name`, by its place in `UNITS`.
+priv fn unit(name: str) -> Option<u64> {
+    for i in 0..UNITS.len() {
+        let names: view str = UNITS[i].names
+        let at: u64 = 0
+        while at < names.len() {
+            let end = name_end(names, at)
+            if std.text.eq_ignore_ascii_case(names[at..end], name) { return .Some(i) }
+            at = end + 1
+        }
+    }
+    .None
+}
+
+/// The unit's name as answers show it.
+priv fn shown(u: u64) -> str { first(UNITS[u].names).to_owned() }
+
+@derive(Copy)
+priv struct UnitPrefix { u: u64, len: u64 }
+
+/// The unit `text` starts with, by the longest name that fits.
+priv fn unit_prefix(text: str) -> Option<UnitPrefix> {
+    let best = UnitPrefix { u: 0, len: 0 }
+    for u in 0..UNITS.len() {
+        let names: view str = UNITS[u].names
+        let at: u64 = 0
+        while at < names.len() {
+            let end = name_end(names, at)
+            let len = end - at
+            let whole = text.len() == len || (text.len() > len && !std.text.is_ascii_alpha(text.byte(len)))
+            if len > best.len && whole && nl.text.starts_with_fold(text, names[at..end]) {
+                best = UnitPrefix { u, len }
+            }
+            at = end + 1
+        }
+    }
+    if best.len == 0 { .None } else { .Some(best) }
+}
+
+priv struct Symbol { sym: str, code: str }
+
+const SYMBOLS: [Symbol; 4] = [
+    Symbol { sym: "$", code: "usd" }, Symbol { sym: "€", code: "eur" },
+    Symbol { sym: "£", code: "gbp" }, Symbol { sym: "¥", code: "jpy" },
+]
+
+/// The lowercase currency code `word` is: three letters, or a symbol.
+priv fn code(word: str) -> Option<str> {
+    for s in SYMBOLS {
+        if word == s.sym { return .Some(s.code.clone()) }
+    }
+    nl.rates_table.lower_code(word)
+}
+
+priv struct Parsed {
+    amount: f64
+    from: str
+    to: str
+    /// Operators the converted value goes through ("* 12"), or empty.
+    ops: str
+}
+
+/// "<amount> <from> to|in <to>", or "<symbol><amount> to|in <to>", either
+/// followed by operators on the converted value: "12 ttd to usd * 12". The
+/// amount is any math (`calc.lead`): "3 * 10 km", "(2 + 3) km", "1,500 m".
+/// Whether the names mean anything, and the operators, is for `answer`.
+priv fn parse(query: str) -> Option<Parsed> {
+    let .Some(p) = split(query) else { return .None }
+    if p.to.is_empty() { .None } else { .Some(p) }
+}
+
+const BLANK: str = " \t"
+
+/// `parse`, the target empty while it is still to be typed.
+priv fn split(query: str) -> Option<Parsed> {
+    let s = nl.text.trim(query, BLANK).to_owned()
+    let symbol = ""
+    for w in SYMBOLS {
+        if s.starts_with(w.sym) {
+            symbol = w.sym.clone()
+            break
+        }
+    }
+    let .Some(head) = nl.calc.lead(nl.text.trim_start(s[symbol.len()..], " ")) else { return .None }
+    let rest = nl.text.trim(head.rest, BLANK)
+    let end: u64 = if !symbol.is_empty() {
+        if !separator_at(rest, 0) { return .None }
+        0
+    } else {
+        let .Some(at) = last_separator(rest) else { return .None }
+        at
+    }
+    let from = if symbol.is_empty() { nl.text.trim(rest[..end], BLANK).to_owned() } else { symbol }
+    let past = if end == 0 { 2 } else { end + 3 }
+    let tail = nl.text.trim(rest[past..], BLANK)
+    let cut = ops_start(tail)
+    .Some(Parsed {
+        amount: head.value
+        from
+        to: nl.text.trim_end(tail[..cut], BLANK).to_owned()
+        ops: tail[cut..].clone()
+    })
+}
+
+/// The blank before the last "to" or "in" of `rest`. The last one leaves inches
+/// in a mixed amount ("5 ft 3 in to cm"); one that ends the text counts only alone.
+priv fn last_separator(rest: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let at: u64 = 1
+    while at + 3 <= rest.len() {
+        let blank = nl.text.has_byte(BLANK, rest.byte(at))
+        if blank && !(at + 3 == rest.len() && found is .Some(_)) && separator_at(rest, at + 1) { found = .Some(at) }
+        at += 1
+    }
+    found
+}
+
+/// Whether "to" or "in" is at byte `at` of `s`, ended by a blank or the text's end.
+priv fn separator_at(s: str, at: u64) -> bool {
+    if s.len() < at + 2 { return false }
+    if s.len() > at + 2 && !nl.text.has_byte(BLANK, s.byte(at + 2)) { return false }
+    let a = std.text.ascii_lower(s.byte(at))
+    let b = std.text.ascii_lower(s.byte(at + 1))
+    (a == 't' && b == 'o') || (a == 'i' && b == 'n')
+}
+
+/// The first byte at `at` or after that is not a blank.
+priv fn skip_blank(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && nl.text.has_byte(BLANK, s.byte(i)) { i += 1 }
+    i
+}
+
+/// Where the operators after a conversion's target begin ("usd * 12" at the
+/// `*`), or `s.len()`. A slash between letters is a unit's own ("km/h").
+priv fn ops_start(s: str) -> u64 {
+    if unit_prefix(s) is .Some(known) { return skip_blank(s, known.len) }
+    for i in 0..s.len() {
+        let in_unit = s.byte(i) == '/' && i > 0 && i + 1 < s.len()
+            && std.text.is_ascii_alpha(s.byte(i - 1)) && std.text.is_ascii_alpha(s.byte(i + 1))
+        if nl.calc.op_len(s, i) > 0 && !in_unit { return i }
+    }
+    s.len()
+}
+
+/// A conversion's two names, as they are kept: a unit's shown name, or a lowercase code.
+@derive(Eq, std.Json)
+pub struct Pair { from: str, to: str }
+
+/// `from` and `to` by the names they are kept under, when one converts to the other.
+pub fn pair_names(from: str, to: str) -> Option<Pair> {
+    let a = unit(from)
+    let b = unit(to)
+    if a is .Some(_) || b is .Some(_) {
+        let .Some(x) = a else { return .None }
+        let .Some(y) = b else { return .None }
+        if UNITS[x].family != UNITS[y].family || x == y { return .None }
+        return .Some(Pair { from: shown(x), to: shown(y) })
+    }
+    let .Some(f) = code(from) else { return .None }
+    let .Some(t) = code(to) else { return .None }
+    if f == t { return .None }
+    .Some(Pair { from: f, to: t })
+}
+
+/// The pair `query` converts between.
+pub fn pair(query: str) -> Option<Pair> {
+    let .Some(p) = parse(query) else { return .None }
+    if source_amount(p.amount, p.from) is .Some(a) { return pair_names(first(UNITS[a.unit].names), p.to) }
+    pair_names(p.from, p.to)
+}
+
+pub struct Target { from: str, prefix: str }
+
+/// A conversion's target being typed; operators after it end completion.
+pub fn target(query: str) -> Option<Target> {
+    let .Some(p) = split(query) else { return .None }
+    if !p.ops.is_empty() { return .None }
+    let from = match source_amount(p.amount, p.from) {
+        .Some(a) => shown(a.unit)
+        .None => {
+            let .Some(c) = code(p.from) else { return .None }
+            c
+        }
+    }
+    .Some(Target { from, prefix: p.to.clone() })
+}
+
+priv struct Common { from: str, to: str }
+
+const COMMON: [Common; 38] = [
+    Common { from: "cm", to: "in" }, Common { from: "in", to: "cm" }, Common { from: "mm", to: "in" },
+    Common { from: "m", to: "ft" }, Common { from: "ft", to: "m" }, Common { from: "yd", to: "m" },
+    Common { from: "km", to: "mi" }, Common { from: "mi", to: "km" }, Common { from: "oz", to: "lb" },
+    Common { from: "lb", to: "kg" }, Common { from: "kg", to: "lb" }, Common { from: "g", to: "oz" },
+    Common { from: "°C", to: "°F" }, Common { from: "°F", to: "°C" }, Common { from: "K", to: "°C" },
+    Common { from: "L", to: "gal" }, Common { from: "gal", to: "L" }, Common { from: "mL", to: "floz" },
+    Common { from: "floz", to: "mL" }, Common { from: "cup", to: "mL" }, Common { from: "m2", to: "ft2" },
+    Common { from: "ft2", to: "m2" }, Common { from: "km/h", to: "mph" }, Common { from: "mph", to: "km/h" },
+    Common { from: "h", to: "min" }, Common { from: "min", to: "s" }, Common { from: "s", to: "min" },
+    Common { from: "psi", to: "bar" }, Common { from: "bar", to: "psi" }, Common { from: "kJ", to: "kcal" },
+    Common { from: "kcal", to: "kJ" }, Common { from: "GB", to: "MB" }, Common { from: "MB", to: "GB" },
+    Common { from: "GiB", to: "GB" }, Common { from: "usd", to: "eur" }, Common { from: "eur", to: "usd" },
+    Common { from: "gbp", to: "usd" }, Common { from: "ttd", to: "usd" },
+]
+
+const COMMON_CODES: [str; 5] = ["usd", "eur", "gbp", "jpy", "cad"]
+
+/// What completes the target being typed, or "": `choices` made before, then the
+/// common pairs, then any that fits. Accepting it remains the field's own action.
+pub fn completion(query: str, choices: [Pair]) -> str {
+    let .Some(t) = target(query) else { return "" }
+    let from = unit(t.from)
+    if from is .Some(f) {
+        if unit(t.prefix) is .Some(to) {
+            if UNITS[f].family == UNITS[to].family { return "" }
+        }
+    } else if t.prefix.len() == 3 {
+        return ""
+    }
+    for p in choices {
+        if std.text.eq_ignore_ascii_case(p.from, t.from) {
+            if suffix(query, t, p.to) is .Some(more) { return more }
+        }
+    }
+    for p in COMMON {
+        if std.text.eq_ignore_ascii_case(p.from, t.from) {
+            if suffix(query, t, p.to) is .Some(more) { return more }
+        }
+    }
+    if from is .Some(f) {
+        for u in 0..UNITS.len() {
+            if UNITS[u].family != UNITS[f].family || u == f { continue }
+            if suffix(query, t, first(UNITS[u].names)) is .Some(more) { return more }
+        }
+    } else {
+        for to in COMMON_CODES {
+            if suffix(query, t, to) is .Some(more) { return more }
+        }
+    }
+    ""
+}
+
+priv fn suffix(query: str, t: Target, to: str) -> Option<str> {
+    if pair_names(t.from, to) is .None { return .None }
+    if to.len() <= t.prefix.len() || !nl.text.starts_with_fold(to, t.prefix) { return .None }
+    let rest: view str = to[t.prefix.len()..]
+    let space = t.prefix.is_empty() && !query.is_empty() && !nl.text.has_byte(BLANK, query.byte(query.len() - 1))
+    .Some(if space { " $rest" } else { "$rest" })
+}
+
+pub struct UnitAnswer { amount: f64, value: f64, from: str, to: str }
+
+pub struct Money {
+    amount: f64
+    value: f64
+    /// One unit of `from` in `to`.
+    rate: f64
+    from: str
+    to: str
+    date: str
+}
+
+pub enum Answer {
+    Unit(UnitAnswer)
+    Money(Money)
+    /// Currencies by the look of it, but there is no table to say.
+    Pending
+}
+
+/// What `query` converts to, or none if it is not a conversion: unknown
+/// names, units of different kinds ("10 m to min"), or math that doesn't
+/// compute around it ("10 km to mi *"). The answer's `amount` is the math
+/// before the units worked out, its `value` the converted one carried
+/// through the operators after them.
+pub fn answer(query: str, rates: Option<view nl.rates_table.Rates>) -> Option<Answer> {
+    let .Some(p) = parse(query) else { return .None }
+    let source = source_amount(p.amount, p.from)
+    let b = unit(p.to)
+    if source is .Some(_) || b is .Some(_) {
+        let .Some(a) = source else { return .None }
+        let .Some(y) = b else { return .None }
+        let x = a.unit
+        if UNITS[x].family != UNITS[y].family { return .None }
+        let base = a.amount * UNITS[x].scale + UNITS[x].offset
+        let .Some(value) = nl.calc.carry((base - UNITS[y].offset) / UNITS[y].scale, p.ops) else { return .None }
+        return .Some(.Unit(UnitAnswer { amount: a.amount, value, from: shown(x), to: shown(y) }))
+    }
+    let .Some(f) = code(p.from) else { return .None }
+    let .Some(t) = code(p.to) else { return .None }
+    let .Some(table) = rates else {
+        // Nothing to convert with yet: the operators are tried on the
+        // amount, which has the answer's sign, so bad math is not pending.
+        return if nl.calc.carry(p.amount, p.ops) is .Some(_) { .Some(.Pending) } else { .None }
+    }
+    let .Some(rf) = table.of(f) else { return .None }
+    let .Some(rt) = table.of(t) else { return .None }
+    let rate = rt / rf
+    let .Some(value) = nl.calc.carry(p.amount * rate, p.ops) else { return .None }
+    .Some(.Money(Money {
+        amount: p.amount
+        value
+        rate
+        from: std.text.ascii_upper_str(f)
+        to: std.text.ascii_upper_str(t)
+        date: table.date.clone()
+    }))
+}
+
+@derive(Copy)
+priv struct Amount { amount: f64, unit: u64 }
+
+/// The most parts a mixed amount has ("5 ft 3 in" has two).
+const PARTS_MAX: u64 = 8
+
+/// `value` of the unit `text`, or a mixed amount ("5 ft 3 in", its `text`
+/// from "ft" on) in its first unit.
+priv fn source_amount(value: f64, text: str) -> Option<Amount> {
+    if unit(text) is .Some(u) { return .Some(Amount { amount: value, unit: u }) }
+    let .Some(head) = unit_prefix(text) else { return .None }
+    if UNITS[head.u].family == .Temperature { return .None }
+    let total = value
+    let at = skip_blank(text, head.len)
+    let parts: u64 = 1
+    while at < text.len() {
+        if parts == PARTS_MAX { return .None }
+        let .Some(number) = nl.calc.lead(text[at..]) else { return .None }
+        if number.value < 0.0 { return .None }
+        at = skip_blank(text, text.len() - number.rest.len())
+        let .Some(next) = unit_prefix(text[at..]) else { return .None }
+        if UNITS[next.u].family != UNITS[head.u].family { return .None }
+        let signed = if value < 0.0 { -number.value } else { number.value }
+        total += signed * UNITS[next.u].scale / UNITS[head.u].scale
+        at = skip_blank(text, at + next.len)
+        parts += 1
+    }
+    if !std.f64.is_finite(total) { return .None }
+    .Some(Amount { amount: total, unit: head.u })
+}
+
+/// The longest a number is beside a unit or a currency code. The row and
+/// what it copies take the same room, so they agree on the form.
+pub const NUMBER_LEN: u64 = 32
+
+/// `v` to `decimals` places, with thousands separators when `grouped`;
+/// `calc.scientific` when the grouped form is longer than `NUMBER_LEN`.
+priv fn fixed(v: f64, decimals: u64, grouped: bool) -> str {
+    let s = std.text.fmt_f64_fixed(v, decimals)
+    let g = nl.calc.group(s)
+    if g.len() > NUMBER_LEN { return nl.calc.scientific(v) }
+    if grouped { g } else { s }
+}
+
+/// A converted amount of money: two places, more for a tiny one.
+pub fn format_money(v: f64, grouped: bool) -> str {
+    let a = std.f64.abs(v)
+    let places: f64 = if a >= 0.01 || a == 0.0 {
+        2.0
+    } else {
+        std.f64.min(10.0, std.f64.ceil(-std.f64.log10(a)) + 2.0)
+    }
+    fixed(v, places.to_u64(), grouped)
+}
+
+/// An exchange rate to six significant digits, without trailing zeros.
+pub fn format_rate(v: f64) -> str {
+    let places = std.f64.clamp(5.0 - std.f64.floor(std.f64.log10(std.f64.abs(v))), 0.0, 12.0)
+    let s = fixed(v, places.to_u64(), false)
+    if !s.contains(".") || s.contains("e") { return s }
+    nl.text.trim_end(nl.text.trim_end(s, "0"), ".").to_owned()
+}
+
+/// "1 USD = 6.785 TTD · 2026-11-03".
+pub fn rate_line(m: Money) -> str { "1 ${m.from} = ${format_rate(m.rate)} ${m.to} · ${m.date}" }
+
+/// The unit answer as the row shows it, and as Return copies it.
+pub fn format_unit(a: UnitAnswer, grouped: bool) -> str { "${format_unit_value(a.value, grouped)} ${a.to}" }
+
+pub fn format_unit_value(v: f64, grouped: bool) -> str {
+    if v != 0.0 && std.f64.abs(v) < 1e-4 { return nl.calc.scientific(v) }
+    nl.calc.format(v, grouped, NUMBER_LEN)
+}

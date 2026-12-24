@@ -1,0 +1,113 @@
+namespace nl.calc
+
+priv fn close(got: Option<f64>, want: f64) -> bool {
+    if got is .Some(v) { std.f64.abs(v - want) <= 1e-12 } else { false }
+}
+
+test "math is answered, names are not" {
+    assert eval("1 + 2 * 3") == .Some(7.0)
+    assert eval("(1+2)*3") == .Some(9.0)
+    assert eval("2^3^2") == .Some(512.0)
+    assert eval("sqrt(9)") == .Some(3.0)
+    assert eval("3 × 4") == .Some(12.0)
+    assert eval("10 ÷ 4") == .Some(2.5)
+    assert eval("-2*2") == .Some(-4.0)
+    assert eval("2e3 + 0") == .Some(2000.0)
+    assert eval("7 % 3 =") == .Some(1.0)
+    assert eval("1_000 + 1") == .Some(1001.0)
+    for q in ["42", "safari", "e", "1/0", "2 +", "sqrt(-1)", "1,000 * 2", "1_ + 1", "1.2.3 + 1"] {
+        assert eval(q) == .None
+    }
+}
+
+priv fn check_lead(s: str, value: f64, rest: str) needs { std.r#test.Asserts } {
+    let .Some(l) = lead(s) else { assert false; return }
+    assert l.value == value
+    assert l.rest == rest
+}
+
+test "math before a conversion's units, and after them" {
+    check_lead("35 * 7 ttd to usd", 245.0, "ttd to usd")
+    check_lead("(2 + 3) * 2km", 10.0, "km")
+    check_lead("1,500.5 m", 1500.5, "m")
+    check_lead("-1 km", -1.0, "km")
+    check_lead(".5 km", 0.5, "km")
+    for q in ["km to mi", "35 * ttd", "(35 * 7 ttd", "1/0 km"] { assert lead(q) is .None }
+    assert carry(12.0, "* 2") == .Some(24.0)
+    assert carry(12.0, "* 2 + 1") == .Some(25.0)
+    assert carry(12.0, "+ 1 * 2") == .Some(14.0)
+    assert carry(12.0, "^ 2") == .Some(144.0)
+    assert carry(12.0, "/ (1 + 1)") == .Some(6.0)
+    assert carry(12.0, "× 1,000") == .Some(12000.0)
+    assert carry(12.0, "") == .Some(12.0)
+    for ops in ["*", "/ 0", "2", "* (2", "* 2 in cm"] { assert carry(12.0, ops) == .None }
+    assert carry(std.f64.INFINITY, "") == .None
+}
+
+test "values read as people write them" {
+    assert format(1048576.0, true) == "1,048,576"
+    assert format(1048576.0, false) == "1048576"
+    assert format(-1000.0, true) == "-1,000"
+    assert format(2.5, true) == "2.5"
+    assert format(1.0 / 3.0, true) == "0.3333333333"
+    assert group("-1234.50") == "-1,234.50"
+}
+
+test "a value too long to write out is scientific, never empty" {
+    let .Some(big) = eval("10^70") else { assert false; return }
+    assert format(big, true) == "1e70"
+    assert format(big, false) == "1e70"
+    assert scientific(-1.234567e-308) == "-1.23457e-308"
+    // Where the grouped form doesn't fit, the plain one isn't used either.
+    assert format(123456789012345.0, false, 13) == "1.23457e14"
+}
+
+test "one operator set: the parser's, at a start and an end" {
+    for o in ["^", "*", "×", "/", "÷", "%", "+", "-", "−"] {
+        assert op_len("$o 2") == o.len()
+        assert trim_ops("2 $o") == (if o == "%" { "2 %" } else { "2" })
+        assert carry(2.0, "$o 2") is .Some(_)
+    }
+    assert op_len("2") == 0 && op_len("") == 0
+    assert trim_ops("2 + 3 * ") == "2 + 3"
+    assert trim_ops("10 km to mi × −") == "10 km to mi"
+    assert trim_ops(" + ") == ""
+    assert trim_ops("café") == "café"
+    assert trim_ops("50 + 10% * ") == "50 + 10%"
+}
+
+test "long or deeply nested input fails cleanly, without deep recursion" {
+    let nested = "${"(".repeat(100_000)}1"
+    assert eval(nested) == .None
+    assert lead(nested) is .None
+    assert carry(1.0, nested) == .None
+    // Signs need no stack: a long run of them still reads.
+    let signs = "${"-".repeat(100_000)}2"
+    check_lead(signs, 2.0, "")
+    assert eval(signs) == .None
+    assert eval("${"-".repeat(100_000)}*2") == .None
+    // A long chain of right-associative powers runs out of stack.
+    assert eval("${"1^".repeat(100_000)}1") == .None
+}
+
+test "nesting within the stack is math as usual" {
+    assert eval("${"1+(".repeat(40)}1${")".repeat(40)}") == .Some(41.0)
+    assert eval("-(-(1+1))*-2") == .Some(-4.0)
+    assert eval("-2^2") == .Some(4.0)
+    assert eval("2^-2") == .Some(0.25)
+    assert eval("abs(-sqrt(4))") == .Some(2.0)
+    assert eval("-sqrt (4) + 0") == .Some(-2.0)
+    assert eval("10 - 4 - 3") == .Some(3.0)
+    assert eval("40 / 4 / 2") == .Some(5.0)
+}
+
+test "percentages preserve remainder and arithmetic precedence" {
+    let cases: Vec<(str, f64)> = [
+        ("20% of 50", 10.0), ("20 % OF 50", 10.0), ("50 + 10%", 55.0), ("50 - 10%", 45.0),
+        ("200 * 15%", 30.0), ("15% * 200", 30.0), ("60 / 15%", 400.0), ("(50 + 50) + 10%", 110.0),
+        ("10% + 5", 5.1), ("1 + 50% of 10%", 1.05), ("2^3% + 1", 1.08), ("7 % 3", 1.0),
+        ("7%3", 1.0), ("10 % (3)", 1.0), ("100 + 10% * 2", 100.2),
+    ]
+    for c in cases { assert close(eval(c.0), c.1) }
+    for q in ["10%", "100 %", "3 of 4", "20% of", "20% off", "2 + 10%%"] { assert eval(q) == .None }
+}

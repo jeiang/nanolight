@@ -1,0 +1,81 @@
+/// Which screen the panel shows, one at a time, and how long each lasts once
+/// the panel goes away.
+namespace nl.screen
+
+@derive(Copy, Eq)
+pub enum Kind { Rows, Preview, Settings, Clipboard, Script, Welcome }
+
+/// What takes the screen up away, mildest first: each kind lasts through
+/// the milder ones (`lasts`) and goes at the rest.
+@derive(Copy, Eq, Ord)
+pub enum Why {
+    /// The panel is shown again, within `Away.pop_after` of going.
+    Shown
+    /// The panel is shown again after it: it reopens at the root.
+    Popped
+    /// Another screen opens in its place.
+    Replaced
+    /// Escape, or the screen's own way out.
+    Closed
+}
+
+/// The mildest `Why` each kind goes at; the rows, the root, never go.
+priv fn goes_at(kind: Kind) -> Option<Why> {
+    match kind {
+        .Rows => .None
+        // A page and Settings are for the one showing.
+        .Preview | .Settings => .Some(.Shown)
+        // Clipboard History and a script's screen wait, until the root.
+        .Clipboard | .Script => .Some(.Popped)
+        // The welcome waits until it is done or skipped.
+        .Welcome => .Some(.Replaced)
+    }
+}
+
+pub fn lasts(kind: Kind, why: Why) -> bool {
+    if goes_at(kind) is .Some(at) { why < at } else { true }
+}
+
+pub const DEFAULT_POP_AFTER: u32 = 90
+
+/// When the panel went away, and how long it may be away before it
+/// reopens at the root.
+@derive(Copy)
+pub struct Away {
+    /// Seconds; none while it is up.
+    at: Option<i64> = .None
+    /// Seconds; 0 is never. config.toml's `pop_to_root_seconds` sets it.
+    pop_after: u32 = 90
+}
+
+pub fn Away.hid(mut a: Away, now: i64) { a.at = .Some(now) }
+
+/// What showing it at `now` takes away: one answer per going away.
+pub fn Away.shown(mut a: Away, now: i64) -> Why {
+    let .Some(t) = a.at else { return .Shown }
+    a.at = .None
+    if a.pop_after > 0 && now - t > a.pop_after.to_i64() { .Popped } else { .Shown }
+}
+
+test "each screen lasts through what its kind says" {
+    assert lasts(.Rows, .Closed)
+    assert !lasts(.Settings, .Shown) && !lasts(.Preview, .Shown)
+    assert lasts(.Clipboard, .Shown) && !lasts(.Clipboard, .Popped)
+    assert lasts(.Script, .Shown) && !lasts(.Script, .Popped)
+    assert lasts(.Welcome, .Popped) && !lasts(.Welcome, .Replaced)
+}
+
+test "the panel reopens at the root only after being away longer than pop_after" {
+    let a = Away {}
+    // Never hidden: nothing to pop.
+    assert a.shown(1000) == .Shown
+    a.hid(1000)
+    assert a.shown(1090) == .Shown
+    a.hid(1000)
+    assert a.shown(1091) == .Popped
+    // One answer per hiding.
+    assert a.shown(5000) == .Shown
+    a.pop_after = 0
+    a.hid(1000)
+    assert a.shown(1_000_000) == .Shown
+}

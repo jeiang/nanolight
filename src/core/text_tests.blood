@@ -1,0 +1,23 @@
+namespace nl.text
+
+test "a cut keeps whole characters; an escape keeps whole bytes" {
+    assert clip("éé", 3) == "é"
+    assert clip("abc", 3) == "abc"
+    let out = ""
+    percent_encode(mut out, "a b&c")
+    assert out == "a%20b%26c"
+    let kept = ""
+    percent_encode(mut kept, "/a b/", "/", true)
+    assert kept == "/a+b/"
+    let wide = ""
+    percent_encode(mut wide, "é")
+    assert wide == "%C3%A9"
+}
+
+test "trimming takes only the characters named" {
+    assert trim(" =1 + 2= ", " =") == "1 + 2"
+    assert trim_start("  é ", " ") == "é "
+    assert trim_end("1.500", "0") == "1.5"
+    assert trim("   ", " ") == ""
+    assert starts_with_fold("Kilometers", "KILO") && !starts_with_fold("ki", "kilo")
+}
