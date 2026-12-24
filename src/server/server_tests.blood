@@ -1,0 +1,125 @@
+namespace nl.server
+
+const TOKEN: str = "s3cret-token"
+
+priv fn tokens() -> Vec<Token> { [Token { account: "alice", digest: digest_of(TOKEN) }] }
+
+priv fn send(method: http.Method, body: str) -> Reply needs { std.sys.Fs, std.Log } {
+    handle("/state", tokens(), Request { method, path: "/v1/sync", authorization: "Bearer $TOKEN", body: body.clone() })
+}
+
+priv fn put_first(body: str) -> Reply needs { std.sys.Fs, std.Log } {
+    handle("/state", tokens(), Request {
+        method: .Put,
+        path: "/v1/sync",
+        authorization: "Bearer $TOKEN",
+        first: true,
+        body: body.clone(),
+    })
+}
+
+priv fn record(hotkey: str, at: i64) -> str {
+    nl.settings.encode(nl.settings.Settings { hotkey: hotkey.clone(), suggest: true, at })
+}
+
+priv fn hotkey_of(r: Reply) -> str { if nl.settings.decode(r.body) is .Some(s) { s.hotkey } else { "" } }
+
+test "a record round-trips with the right token, and is not there before the first PUT" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.create_dir("/state")?
+        assert send(.Get, "").status == 404
+        let body = record("cmd_space", 10)
+        let put = send(.Put, body)
+        assert put.status == 200 && put.account == "alice"
+        let got = send(.Get, "")
+        assert got.status == 200 && got.body == body
+        let health = handle("/state", [], Request { method: .Get, path: "/healthz" })
+        assert health.status == 200 && health.body == "ok"
+        // A write leaves no temp file.
+        assert std.sys.Fs.list("/state")?.map({ e => e.name.clone() }) == ["alice.json"]
+        assert send(.Delete, "").status == 405
+        let elsewhere = Request { method: .Get, path: "/v1/other", authorization: "Bearer $TOKEN" }
+        assert handle("/state", tokens(), elsewhere).status == 404
+    }
+}
+
+test "a missing or wrong token is refused, and nothing is read or written" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.create_dir("/state")?
+        for authorization in ["", "Bearer ", "Bearer wrong", "Basic $TOKEN", TOKEN] {
+            for method in [http.Method.Get, .Put] {
+                let req = Request { method, path: "/v1/sync", authorization: authorization.clone(), body: record("cmd_space", 10) }
+                assert handle("/state", tokens(), req).status == 401
+            }
+        }
+        assert std.sys.Fs.list("/state")?.is_empty()
+    }
+}
+
+test "a body that is not a record is a 400, and one over the limit a 413" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.create_dir("/state")?
+        for body in ["not json", "{}", r#"{"v":9,"hotkey":"x","suggest":true,"at":1}"#] { assert send(.Put, body).status == 400 }
+        assert send(.Put, " ".repeat(nl.sync_protocol.MAX_BODY + 1)).status == 413
+        assert send(.Get, "").status == 404
+    }
+}
+
+test "a merge that outgrows the stored limit sheds apps and stays readable" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.create_dir("/state")?
+        // Control bytes are sent escaped, six bytes each: a few PUTs' apps, each
+        // body under the request limit, merge past the stored one.
+        let pad = "\u{1}".repeat(400)
+        for k in 0..3 {
+            let launches: Vec<nl.settings.Launch> = []
+            for i in 0..100 { launches.push(nl.settings.Launch { name: "App", path: "/Applications/$k/${1000 + i}/$pad", count: 1 }) }
+            let body = nl.settings.encode(nl.settings.Settings { hotkey: "cmd_space", suggest: true, at: 1, launches })
+            assert body.len() <= nl.sync_protocol.MAX_BODY
+            let put = send(.Put, body)
+            assert put.status == 200 && put.body.len() <= nl.sync_protocol.MAX_STORED
+            let got = send(.Get, "")
+            assert got.status == 200 && hotkey_of(got) == "cmd_space"
+            let kept = if nl.settings.decode(got.body) is .Some(s) { s.launches.len() } else { 0 }
+            // All of them, until they no longer fit.
+            assert if k < 2 { kept == 100 * (k + 1) } else { kept > 0 && kept < 300 }
+        }
+    }
+}
+
+test "a first sync keeps the stored record, a later one the newer" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.create_dir("/state")?
+        assert hotkey_of(send(.Put, record("cmd_space", 100))) == "cmd_space"
+        // A new machine's first sync: the account's choice wins, though this one is newer.
+        assert hotkey_of(put_first(record("opt_space", 500))) == "cmd_space"
+        // Later: the newer wins, either way round.
+        assert hotkey_of(send(.Put, record("opt_space", 600))) == "opt_space"
+        assert hotkey_of(send(.Put, record("cmd_space", 200))) == "opt_space"
+    }
+}
+
+test "an unreadable record is not overwritten" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.create_dir("/state")?
+        std.sys.Fs.write("/state/alice.json", std.bytes.of_str("garbage"))?
+        assert send(.Put, record("cmd_space", 10)).status == 500
+        assert std.sys.Fs.read_text("/state/alice.json")? == "garbage"
+    }
+}
+
+test "a tokens file lists accounts by their token's hash, and says which line is wrong" {
+    assert std.enc.hex_32(digest_of("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let hash = std.enc.hex_32(digest_of(TOKEN))
+    let two = parse_tokens("# accounts\nalice:$hash  # laptop\n\na_b-1: $hash\r\n")?
+    assert two.len() == 2 && two[0].account == "alice" && two[1].account == "a_b-1"
+    assert authenticate(two, "Bearer $TOKEN") == .Some("a_b-1")
+    for name in ["Alice", "al ice", "../x", "", "a".repeat(65)] {
+        let bad = try parse_tokens("$name:$hash")
+        assert bad is .Err(e) && e == (BadTokens { line: 1, why: "not an account name" })
+    }
+    for text in ["ok:abc", "ok", "ok:${"g".repeat(64)}"] {
+        let bad = try parse_tokens("# fine\n$text")
+        assert bad is .Err(e) && e.line == 2
+    }
+}

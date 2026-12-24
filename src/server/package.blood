@@ -1,0 +1,12 @@
+/// nanolight-server: keeps one settings record per account for the machines
+/// that sync to it.
+Package {
+    name: "nanolight.server"
+    entry: "nl.server_main.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "nanolight.core" },
+        Dep { name: "nanolight.host", caps: [.Env, .Fs] },
+    ]
+}

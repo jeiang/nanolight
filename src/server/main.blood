@@ -1,0 +1,115 @@
+/// The command: serves the records over HTTP, or prints a token's line.
+namespace nl.server_main
+
+const USAGE: str = r#"usage: nanolight-server serve --listen 127.0.0.1:8890 --state DIR --tokens FILE
+       nanolight-server hash-token TOKEN"#
+
+/// How long a client may take to send its request, and to read the reply.
+const EXCHANGE_MS: u64 = 10_000
+/// Served at once, each holding up to a request and a record; more wait.
+const MAX_CLIENTS: u64 = 64
+
+/// Answers each request with `nl.server.handle`. It has no routes of its own:
+/// what a path answers depends on the token.
+pub layer Sync(state: str, tokens: Vec<nl.server.Token>): http.App needs { std.sys.Fs, std.Log } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let reply = nl.server.handle(state, tokens, nl.server.Request {
+            method: req.method(),
+            path: path.clone(),
+            authorization: req.header("Authorization") ?? "",
+            first: req.header(nl.sync_protocol.FIRST_HEADER) == .Some(nl.sync_protocol.FIRST_VALUE.clone()),
+            body: std.text.from_utf8_lossy(req.body_bytes()),
+        })
+        let who = if reply.account.is_empty() { "-" } else { reply.account }
+        std.Log.info("${http.method_name(req.method())} $path ${reply.status} $who")
+        http.Response.text(reply.status, reply.body).with_content_type(nl.sync_protocol.CONTENT_TYPE)
+    }
+}
+
+pub fn main() -> u8 fails { http.RouteConflict } {
+    provide { std.sys.Host, nl.log.Stderr } {
+        match std.sys.Env.arg(0) {
+            .Some("hash-token") => match std.sys.Env.arg(1) {
+                .Some(token) => {
+                    std.sys.Stdio.write_out("ACCOUNT:${std.enc.hex_32(nl.server.digest_of(token))}\n") ?? return 1
+                    0
+                }
+                .None => usage()
+            }
+            .Some("serve") => serve()?
+            _ => usage()
+        }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    1
+}
+
+priv struct Args { listen: str = "127.0.0.1:8890", state: str = "", tokens: str = "" }
+
+priv fn serve_args() -> Option<Args> needs { std.sys.Env } {
+    let args = Args {}
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(name) {
+        let value = std.sys.Env.arg(i + 1)?
+        match name {
+            "--listen" => { args.listen = value }
+            "--state" => { args.state = value }
+            "--tokens" => { args.tokens = value }
+            _ => { return .None }
+        }
+        i += 2
+    }
+    if args.state.is_empty() || args.tokens.is_empty() { .None } else { .Some(args) }
+}
+
+priv fn serve() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.Log }
+    fails { http.RouteConflict } {
+    let .Some(args) = serve_args() else { return usage() }
+    try {
+        let text = std.sys.Fs.read_text(args.tokens)?
+        let tokens = nl.server.parse_tokens(text)?
+        if tokens.is_empty() {
+            std.Log.error("${args.tokens} has no tokens")
+            return 1
+        }
+        std.sys.Fs.make_dir_all(args.state)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(args.listen)?, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        std.Log.info("listening on ${args.listen}, ${tokens.len()} account(s)")
+        let options = http.ServeOptions {
+            config: http.Config {
+                max_body: nl.sync_protocol.MAX_BODY,
+                idle_ms: EXCHANGE_MS,
+                write_ms: EXCHANGE_MS,
+                queue_at_cap: true,
+            },
+            max_conns: MAX_CLIENTS,
+        }
+        provide { Sync(args.state, tokens) } {
+            http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.Log.error("$path: ${kind.message()}")
+            1
+        }
+        nl.server.BadTokens { line, why } => {
+            std.Log.error("${args.tokens}:$line: $why")
+            1
+        }
+        std.Malformed { .. } => {
+            std.Log.error("bad --listen ${args.listen}, or ${args.tokens} is not text")
+            1
+        }
+        _ => ?
+    }
+}

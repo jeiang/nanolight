@@ -1,0 +1,124 @@
+/// nanolight-server's side of the sync wire (`nl.sync_protocol`): the tokens,
+/// and one settings record (`nl.settings`) per account, kept in the state
+/// folder as `<account>.json`.
+namespace nl.server
+
+pub struct Token {
+    account: str
+    /// SHA-256 of the bearer token.
+    digest: [u8; 32]
+}
+
+/// What a tokens file holds for `token`, before its hex.
+pub fn digest_of(token: str) -> [u8; 32] { std.crypto.sha256(token) }
+
+/// The line of a tokens file that does not read, and why.
+@derive(Eq, Show)
+pub struct BadTokens { line: u64, why: str }
+
+/// A tokens file: `account:sha256hex(token)` per line; `#` starts a comment.
+pub fn parse_tokens(text: str) -> Vec<Token> fails { BadTokens } {
+    let out: Vec<Token> = []
+    let line: u64 = 0
+    for raw in text.split_views("\n") {
+        line += 1
+        let l = nl.text.trim(raw[..raw.find("#") ?? raw.len()], " \t\r")
+        if l.is_empty() { continue }
+        let colon = l.find(":") ?? fail BadTokens { line, why: "no colon after the account" }
+        let account = nl.text.trim(l[..colon], " \t")
+        if !nl.sync_protocol.valid_account(account) { fail BadTokens { line, why: "not an account name" } }
+        let digest: [u8; 32] = [0; 32]
+        let hex = nl.text.trim(l[colon + 1..], " \t").to_owned()
+        let read = if hex.len() == 64 { std.enc.hex_decode(hex, mut digest) ?? 0 } else { 0 }
+        if read != 32 { fail BadTokens { line, why: "not a SHA-256 in hex" } }
+        out.push(Token { account: account.to_owned(), digest })
+    }
+    out
+}
+
+/// The account whose token this is. Every entry is compared, in constant
+/// time, so the time taken does not say how close a guess was.
+priv fn authenticate(tokens: Vec<Token>, authorization: str) -> Option<str> {
+    let given = authorization.strip_prefix(nl.sync_protocol.BEARER_PREFIX) ?? ""
+    let digest = digest_of(given)
+    let found: Option<str> = .None
+    for t in tokens {
+        if std.crypto.ct_eq(t.digest, digest) { found = .Some(t.account.clone()) }
+    }
+    if given.is_empty() { .None } else { found }
+}
+
+pub struct Request {
+    method: http.Method
+    path: str
+    /// The Authorization header, or "".
+    authorization: str = ""
+    /// This machine's first sync (`nl.sync_protocol.FIRST_HEADER`).
+    first: bool = false
+    body: str = ""
+}
+
+pub struct Reply {
+    status: u16
+    body: str = ""
+    /// Who it was, once authenticated (for the log).
+    account: str = ""
+}
+
+pub fn handle(state: str, tokens: Vec<Token>, req: Request) -> Reply needs { std.sys.Fs, std.Log } {
+    if req.path == nl.sync_protocol.HEALTH_PATH {
+        return if req.method == .Get { Reply { status: 200, body: "ok" } } else { Reply { status: 405 } }
+    }
+    let .Some(account) = authenticate(tokens, req.authorization) else {
+        return Reply { status: 401, body: "unauthorized" }
+    }
+    if req.path != nl.sync_protocol.PATH { return Reply { status: 404, account } }
+    // A valid account name is safe as a file name.
+    let path = std.path.join(state, "$account.json")
+    try {
+        let (status, body) = match req.method {
+            .Get => match stored(path)? {
+                .Some(body) => (200u16, body)
+                .None => (404u16, "")
+            }
+            .Put => put(path, req)?
+            _ => (405u16, "")
+        }
+        Reply { status, body, account }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.error("$path: ${kind.message()}")
+            Reply { status: 500, body: "server error", account }
+        }
+        Unreadable { .. } => {
+            std.Log.error("$path is not a record this version reads; left as it is")
+            Reply { status: 500, body: "server error", account }
+        }
+    }
+}
+
+/// A stored record that does not read: it is not replaced, that would lose it.
+@derive(Copy)
+priv struct Unreadable {}
+
+priv fn stored(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, nl.sync_protocol.MAX_STORED)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return .None }
+        _ => ?
+    }
+    .Some(bytes.into_str() ?? fail Unreadable {})
+}
+
+/// Merges the request's record into the stored one: a status and a body.
+priv fn put(path: str, req: Request) -> (u16, str) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    if req.body.len() > nl.sync_protocol.MAX_BODY { return (413, "") }
+    let .Some(incoming) = nl.settings.decode(req.body) else { return (400, "bad record") }
+    let have = match stored(path)? {
+        .Some(body) => nl.settings.decode(body) ?? fail Unreadable {}
+        .None => incoming.clone()
+    }
+    let merged = nl.settings.merge(incoming, have, req.first)
+    let .Some(body) = nl.settings.encode_within(merged, nl.sync_protocol.MAX_STORED) else { return (413, "") }
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    (200, body)
+}
