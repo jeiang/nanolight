@@ -55,6 +55,8 @@ void nl_prepare(void);
 // The main screen: x, y, width, height in points, y up.
 void nl_screen(float *into, size_t n);
 uint32_t nl_dark(void);
+// Seconds since a key, a click or a move anywhere on this Mac.
+uint32_t nl_idle_s(void);
 // How large to draw, in thousandths, where ui doesn't know the screen's own
 // scale: X11's.
 uint32_t nl_scale(void);

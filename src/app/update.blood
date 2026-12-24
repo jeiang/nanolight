@@ -10,11 +10,13 @@
 /// disk image nor translocated, elsewhere a program in a folder it can write.
 namespace nl.update
 
-/// Where the releases are read from instead: the update test's server.
-const FEED_ENV: str = "NANOLIGHT_UPDATE_FEED"
-/// Set in the copy an update restarted into, by this build's updater and by
-/// the ones before it.
+// Named as in every release: a check updates one to the next, and one's
+// updater starts the next.
+/// Where the releases are read from instead: tools/verify_update.blood's server.
+const FEED_ENV: str = "NANOUI_UPDATE_FEED"
+/// Set in the copy an update restarted into: `OPEN` when the panel was.
 pub const RESTARTED_ENV: str = "NANOUI_RESTORE"
+pub const OPEN: str = "active"
 const MANIFEST_MAX_S: u64 = 30
 const ARCHIVE_MAX_S: u64 = 900
 const ARCHIVE_MAX_BYTES: u64 = 1 << 30
@@ -32,11 +34,11 @@ pub struct Copy {
 pub struct Staged { version: str, path: str }
 
 /// The archive of this system's build in each release.
-pub fn asset() -> str {
+priv fn asset() -> str {
     match std.os.target() {
-        .MacOs => "nanolight-macos-arm64.zip"
-        .Windows => "nanolight-windows-x86_64.zip"
-        _ => if std.os.host_cpu() == .Aarch64 { "nanolight-linux-aarch64.tar.gz" } else { "nanolight-linux-x86_64.tar.gz" }
+        .MacOs => nl.release.MAC
+        .Windows => nl.release.WINDOWS
+        _ => if std.os.host_cpu() == .Aarch64 { nl.release.LINUX_ARM } else { nl.release.LINUX_X86 }
     }
 }
 
@@ -225,11 +227,13 @@ priv fn swap(path: str, fresh: str, old: str) needs { std.sys.Fs } fails { std.s
     std.sys.Fs.rename(fresh, path)?
 }
 
-/// Opens the copy once this process is gone, in the background.
-pub fn relaunch(copy: Copy) needs { std.sys.Process, std.Log } {
+/// Opens the copy once this process is gone, in the background; `open`: with
+/// its panel.
+pub fn relaunch(copy: Copy, open: bool) needs { std.sys.Process, std.Log } {
     let (program, args): (str, Vec<str>) = if nl.platform.mac() {
-        let wait = "while /bin/kill -0 \"$$0\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -g \"$$1\""
-        ("/bin/sh", ["-c", wait, "${std.sys.Process.pid()}", copy.path.clone()])
+        let wait = "while /bin/kill -0 \"$$0\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -g --env \"$$1\" \"$$2\""
+        let env = "$RESTARTED_ENV=${if open { OPEN } else { "quiet" }}"
+        ("/bin/sh", ["-c", wait, "${std.sys.Process.pid()}", env, copy.path.clone()])
     } else {
         (copy.path.clone(), [])
     }

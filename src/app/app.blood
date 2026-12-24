@@ -23,6 +23,9 @@ const FIRST_CHECK_MS: u64 = 20 * 1000
 const CHECK_EVERY_MS: u64 = 6 * 60 * 60 * 1000
 /// An update goes in once the panel has been away this long.
 const RESTART_IDLE_MS: u64 = 10 * 1000
+/// Nobody has touched the Mac this long: an update goes in though the panel is
+/// open, and the new copy opens it again.
+const GONE_S: u32 = 5 * 60
 
 /// What is done after a while: only the last time asked for counts.
 @derive(Copy, Eq)
@@ -163,15 +166,16 @@ pub fn App.begin(mut a: App) needs { nl.kv.Store, nl.native.Os, nl.work.Work, ui
     if a.panel.clips.store is .Some(_) { a.wait(.Prune, PRUNE_EVERY_MS) }
     let updated = nl.prefs.text(.Updated) ?? ""
     nl.prefs.remove(.Updated)
-    if !updated.is_empty() || std.sys.Env.var(nl.update.RESTARTED_ENV) is .Some(_) {
-        a.panel.note = "Updated to ${nl.build.VERSION}"
-    }
+    let restarted = std.sys.Env.var(nl.update.RESTARTED_ENV)
+    if !updated.is_empty() || restarted is .Some(_) { a.panel.note = "Updated to ${nl.build.VERSION}" }
     a.update.copy = nl.update.detect()
     if a.update.copy is .Some(_) { a.wait(.Check, FIRST_CHECK_MS) }
     a.sign_in()
     if !nl.prefs.flag(.Onboarded) {
         nl.welcome_screen.start(mut a.panel)
         a.perform()
+        a.show()
+    } else if restarted == .Some(nl.update.OPEN) {
         a.show()
     }
     a.menu_changed()
@@ -353,8 +357,8 @@ priv fn App.due(mut a: App, t: Timer) needs { nl.kv.Store, nl.native.Os, nl.work
             a.check()
             a.wait(.Check, CHECK_EVERY_MS)
         }
-        // In use: going away asks again.
-        .Restart => if !a.visible { a.restart() }
+        // In use: going away asks again, or nobody being there.
+        .Restart => if !a.visible || nl.native.Os.idle_s() >= GONE_S { a.restart() } else { a.wait(.Restart, GONE_S.to_u64() * 1000) }
     }
 }
 
@@ -377,7 +381,7 @@ priv fn App.done(mut a: App, d: nl.work.Done) needs { nl.kv.Store, nl.native.Os,
             a.panel.about.ready = .Some(s.version.clone())
             a.update.staged = .Some(s.clone())
             a.menu_changed()
-            if !a.visible { a.wait(.Restart, RESTART_IDLE_MS) }
+            a.wait(.Restart, RESTART_IDLE_MS)
         }
         .Printed { lane, run, text } => {
             if lane == .Script && run == a.script_run { nl.script_screen.printed(mut a.panel, text) }
@@ -722,7 +726,7 @@ priv fn App.check(mut a: App) needs { nl.work.Work } {
 /// Restarts into the update that waits.
 priv fn App.restart(mut a: App) needs { nl.kv.Store, std.sys.Fs, std.sys.Process, std.Log } {
     if !a.install() { return }
-    if a.update.copy is .Some(copy) { nl.update.relaunch(copy) }
+    if a.update.copy is .Some(copy) { nl.update.relaunch(copy, a.visible) }
     a.quit = true
 }
 

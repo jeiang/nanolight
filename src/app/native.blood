@@ -17,6 +17,7 @@ pub shareable extern service Os {
     fn prepare() = "nl_prepare";
     fn screen(mut into: [f32]) = "nl_screen";
     fn dark() -> u32 = "nl_dark";
+    fn idle_s() -> u32 = "nl_idle_s";
     fn scale() -> u32 = "nl_scale";
     fn showing() = "nl_showing";
     fn shown() = "nl_shown";

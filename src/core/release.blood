@@ -5,6 +5,12 @@ namespace nl.release
 
 pub const REPO: str = "jeiang/nanolight"
 
+/// What each system's build updates itself from, in every release.
+pub const MAC: str = "nanolight-macos-arm64.zip"
+pub const WINDOWS: str = "nanolight-windows-x86_64.zip"
+pub const LINUX_X86: str = "nanolight-linux-x86_64.tar.gz"
+pub const LINUX_ARM: str = "nanolight-linux-aarch64.tar.gz"
+
 /// The version a manifest names, and the checksum of one of its files.
 pub struct Release { version: str, sha256: str }
 

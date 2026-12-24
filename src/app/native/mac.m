@@ -101,6 +101,10 @@ void nl_screen(float *into, size_t n) {
     }
 }
 
+uint32_t nl_idle_s(void) {
+    return (uint32_t)CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType);
+}
+
 uint32_t nl_dark(void) {
     @autoreleasepool {
         NSAppearanceName name = [NSApp.effectiveAppearance
