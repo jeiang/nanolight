@@ -1,0 +1,101 @@
+namespace nl.settings
+
+priv fn launch(name: str, count: u16) -> Launch { Launch { name: name.clone(), count } }
+
+priv fn hotkey_after(a: Settings, b: Settings, prefer_remote: bool) -> str { merge(a, b, prefer_remote).hotkey }
+
+test "two machines merge: the later choice wins, and each app keeps its higher count" {
+    let here = Settings { hotkey: "cmd_space", suggest: true, at: 100, launches: [launch("Safari", 5), launch("Notes", 1)] }
+    let there = Settings { hotkey: "opt_space", suggest: false, at: 200, launches: [launch("Notes", 4), launch("Mail", 2)] }
+    let m = merge(here, there, false)
+    assert m.hotkey == "opt_space" && !m.suggest
+    assert m.launches == [launch("Mail", 2), launch("Notes", 4), launch("Safari", 5)]
+    assert same(m, merge(there, here, false))
+    // This machine changed its key last: it stays.
+    let later = Settings { hotkey: "ctrl_space", suggest: true, at: 300 }
+    assert hotkey_after(later, there, false) == "ctrl_space"
+    // But a first sync takes the account's, whatever this machine picked.
+    assert hotkey_after(later, there, true) == "opt_space"
+}
+
+test "an app is one by its path, or by its name when a record has no path" {
+    let a = Settings { hotkey: "cmd_space", suggest: true, at: 1, launches: [
+        Launch { name: "Mail", path: "/A/Mail.app", count: 2 }, Launch { name: "Mail", path: "/B/Mail.app", count: 3 },
+    ] }
+    let b = Settings { hotkey: "cmd_space", suggest: true, at: 1, launches: [
+        launch("Mail", 9), Launch { name: "Courrier", path: "/B/Mail.app", count: 7 },
+    ] }
+    let m = merge(a, b, false)
+    assert m.launches == [
+        Launch { name: "Mail", path: "/A/Mail.app", count: 9 }, Launch { name: "Mail", path: "/B/Mail.app", count: 7 },
+    ]
+}
+
+test "a record round-trips, and what isn't one isn't taken" {
+    let s = Settings {
+        hotkey: "cmd_space", suggest: true, at: 1793600000
+        launches: [launch("Visual \"Studio\" Code", 3)]
+        quicklinks: [nl.web.Quicklink { name: "DuckDuckGo", url: "https://duckduckgo.com/?q={argument}", keyword: "ddg" }]
+    }
+    let body = encode(s)
+    assert body == r#"{"v":2,"hotkey":"cmd_space","suggest":true,"at":1793600000,"launches":[{"name":"Visual \"Studio\" Code","path":"","count":3}],"quicklinks":[{"name":"DuckDuckGo","url":"https://duckduckgo.com/?q={argument}","keyword":"ddg"}]}"#
+    let .Some(back) = decode(body) else { assert false; return }
+    assert same(s, back)
+    for bad in [
+        "not json", r#"{"v":3,"hotkey":"x","suggest":true,"at":1}"#, r#"{"v":2,"hotkey":"","suggest":true,"at":1}"#,
+        r#"{"v":2,"hotkey":"x","suggest":true,"at":1,"quicklinks":[{"name":"","url":"u"}]}"#,
+        r#"{"v":2,"hotkey":"x","suggest":true,"at":1,"launches":[{"name":"a","count":70000}]}"#,
+    ] {
+        assert decode(bad) is .None
+    }
+    // Fields a later version adds are passed over; a v1 record has no quicklinks.
+    assert decode(r#"{"v":2,"hotkey":"cmd_space","suggest":false,"at":5,"theme":"dark"}"#) is .Some(_)
+    let .Some(old) = decode(r#"{"v":1,"hotkey":"cmd_space","suggest":true,"at":5}"#) else { assert false; return }
+    assert old.quicklinks.is_empty() && merge(old, old, false).v == 2
+    assert merge(old, s, false).quicklinks.len() == 1 && merge(s, old, false).quicklinks.len() == 1
+}
+
+test "a record's launches out of bounds are dropped, the rest kept" {
+    let s = Settings { hotkey: "cmd_space", suggest: true, at: 1, launches: [
+        launch("", 1), launch("n".repeat(MAX_LAUNCH_NAME + 1), 2),
+        Launch { name: "Safari", path: "p".repeat(MAX_LAUNCH_PATH + 1), count: 3 }, launch("Notes", 4),
+    ] }
+    let .Some(back) = decode(encode(s)) else { assert false; return }
+    assert back.launches == [launch("Notes", 4)]
+}
+
+priv fn numbered(n: u64) -> Settings {
+    let launches: Vec<Launch> = []
+    for i in 0..n {
+        let digits = ""
+        digits.push_u64_pad_start(i, 4, std.text.Char('0'))
+        launches.push(Launch { name: "App", path: "/Applications/$digits", count: i.to_u16() })
+    }
+    Settings { hotkey: "cmd_space", suggest: true, at: 1, launches }
+}
+
+test "a record too big for the limit sheds its least opened apps" {
+    let s = numbered(100)
+    let whole = encode(s)
+    let .Some(body) = encode_within(s, whole.len() - 1) else { assert false; return }
+    let .Some(got) = decode(body) else { assert false; return }
+    assert got.launches.len() == 50
+    for l in got.launches { assert l.count >= 50 }
+    assert encode_within(s, 10) is .None
+    assert encode_within(s, whole.len()) == .Some(whole)
+}
+
+test "a record keeps the most opened apps, at most the cap" {
+    let s = numbered(nl.launch_counts.MAX + 50)
+    let .Some(got) = decode(encode(s)) else { assert false; return }
+    assert got.launches.len() == nl.launch_counts.MAX
+    for l in got.launches { assert l.count >= 50 }
+    assert merge(s, s, false).launches.len() == nl.launch_counts.MAX
+}
+
+test "the fullest record without launches encodes within its bound" {
+    let field = "x".repeat(MAX_QUICKLINK_FIELD)
+    let links = [nl.web.Quicklink { name: field.clone(), url: field.clone(), keyword: field.clone() } for _ in 0..MAX_QUICKLINKS]
+    let s = Settings { v: 255, hotkey: "k".repeat(nl.keys.NAME_MAX), suggest: false, at: std.i64.MIN, quicklinks: links }
+    assert encode(s).len() <= MAX_WITHOUT_LAUNCHES
+}

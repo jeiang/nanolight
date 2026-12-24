@@ -3,4 +3,5 @@
 Package {
     name: "nanolight.core"
     caps: []
+    deps: [Dep { name: "toml", source: .Blood }]
 }

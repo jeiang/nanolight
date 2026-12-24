@@ -1,0 +1,34 @@
+/// What this build can do, for the code that offers a feature or not, and
+/// the words that differ by OS. A key of one's own is `nl.keys.any_key`.
+namespace nl.platform
+
+pub fn mac() -> bool { std.os.target() is .MacOs }
+pub fn windows() -> bool { std.os.target() is .Windows }
+
+/// Local file search (Spotlight's index).
+pub fn files() -> bool { mac() }
+/// A search's page in the panel; elsewhere it opens in the browser.
+pub fn preview() -> bool { mac() }
+/// The menu bar icon.
+pub fn tray() -> bool { mac() }
+/// Checking for and installing updates.
+pub fn updater() -> bool { !nl.build.NIX }
+/// Opening at login, switched in Nanolight.
+pub fn login_ui() -> bool { !nl.build.NIX }
+/// The welcome asks for the key.
+pub fn key_ui() -> bool { !nl.build.NIX }
+/// System Settings' panes, listed among the results (settings_panes.blood).
+pub fn panes() -> bool { mac() }
+/// The system keeps a table of its shortcuts, read for who holds a key and
+/// freed in Keyboard Shortcuts; a PC has none: each key is tried, and
+/// another one is the fix.
+pub fn system_shortcuts() -> bool { mac() }
+/// The launchers that may answer the same key (shortcut_clash.blood) are Mac
+/// apps: looked for running, and asked to quit.
+pub fn launchers() -> bool { mac() }
+
+/// The key held for the panel's shortcuts (⌘1, ⌘↩, ⌘,): Ctrl on a PC.
+pub fn modifier() -> str { if mac() { "⌘" } else { "Ctrl+" } }
+/// What the panel calls the computer it runs on, and several.
+pub fn machine() -> str { if mac() { "Mac" } else { "PC" } }
+pub fn machines() -> str { if mac() { "Macs" } else { "Computers" } }

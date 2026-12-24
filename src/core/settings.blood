@@ -1,0 +1,183 @@
+/// What Nanolight syncs between a person's machines, as one record: the key
+/// that opens it, whether Google's suggestions are on, the quicklinks, and
+/// how often each app was opened (what an empty panel suggests). JSON.
+/// nanolight-server decodes, merges and re-encodes it with this same schema
+/// (`SCHEMA_VERSION`), so the two ship together.
+///
+/// Two machines merge, never overwrite: the choices (the key, the
+/// suggestions, the quicklinks) go with whichever changed them last (`at`),
+/// and each app keeps the higher count of the two, so what you open most
+/// anywhere comes up first.
+namespace nl.settings
+
+@derive(Eq, std.Json)
+pub struct Launch {
+    name: str
+    /// Stable across locales; empty in older synced records.
+    path: str = ""
+    count: u16
+}
+
+/// A launch's name and path at most; one longer is dropped.
+const MAX_LAUNCH_NAME: u64 = 255
+const MAX_LAUNCH_PATH: u64 = 512
+
+priv fn launch_fits(l: Launch) -> bool {
+    !l.name.is_empty() && l.name.len() <= MAX_LAUNCH_NAME && l.path.len() <= MAX_LAUNCH_PATH
+}
+
+const MAX_QUICKLINKS: u64 = 64
+const MAX_QUICKLINK_FIELD: u64 = 512
+
+/// A quicklink with its name, its address and its keyword in bounds.
+priv fn quicklink_fits(q: nl.web.Quicklink) -> bool {
+    !q.name.is_empty() && !q.url.is_empty() && q.name.len() <= MAX_QUICKLINK_FIELD
+        && q.url.len() <= MAX_QUICKLINK_FIELD && q.keyword.len() <= MAX_QUICKLINK_FIELD
+}
+
+/// Why the `i`th quicklink of a list cannot be listed, if it can't: the one
+/// rule for those from config.toml, the store and sync alike.
+pub fn quicklink_problem(i: u64, q: nl.web.Quicklink) -> Option<str> {
+    if i >= MAX_QUICKLINKS { return .Some("only $MAX_QUICKLINKS quicklinks are kept") }
+    if !quicklink_fits(q) {
+        return .Some("a name and an address are needed, each at most $MAX_QUICKLINK_FIELD bytes")
+    }
+    if !nl.web.web_url(q.url) { return .Some("only http and https addresses work") }
+    .None
+}
+
+/// 2 added `quicklinks`.
+pub const SCHEMA_VERSION: u8 = 2
+const SCHEMA_VERSION_OLDEST: u8 = 1
+
+@derive(std.Json)
+pub struct Settings {
+    v: u8 = 2
+    /// nl.keys.Choice's name: "cmd_space", or a recorded "key:7:2048:120".
+    hotkey: str
+    suggest: bool
+    /// When one of the choices last changed, on whichever machine (unix seconds).
+    at: i64
+    launches: Vec<Launch> = []
+    /// Empty: the built-in ones.
+    quicklinks: Vec<nl.web.Quicklink> = []
+}
+
+/// The longest a record without launches encodes to when no text in it needs
+/// escaping: a request has room for that much (account.blood), whatever
+/// launches it sheds.
+pub const MAX_WITHOUT_LAUNCHES: u64 = 100 + 32 + 64 * (37 + 3 * 512)
+
+pub fn encode(s: Settings) -> str { std.json.encode(s) }
+
+/// A record's body, or none when it isn't one of ours. Launches out of
+/// bounds are dropped; past `launch_counts.MAX`, the least opened apps are
+/// left out.
+pub fn decode(body: str) -> Option<Settings> {
+    let s = try { std.json.decode<Settings>(body)? } catch { std.json.Bad { .. } => { return .None } }
+    if s.v < SCHEMA_VERSION_OLDEST || s.v > SCHEMA_VERSION { return .None }
+    if s.hotkey.is_empty() || s.hotkey.len() > nl.keys.NAME_MAX { return .None }
+    if s.quicklinks.len() > MAX_QUICKLINKS { return .None }
+    for q in s.quicklinks {
+        if !quicklink_fits(q) { return .None }
+    }
+    s.launches.retain { l => launch_fits(l) }
+    keep_most_opened(mut s.launches)
+    .Some(s)
+}
+
+/// The two, merged. `prefer_remote`: this machine's first sync, where the
+/// account's key and choices win over what a fresh install picked.
+pub fn merge(local: Settings, remote: Settings, prefer_remote: bool) -> Settings {
+    let from = if prefer_remote || remote.at > local.at { remote.clone() } else { local.clone() }
+    let launches: Vec<Launch> = []
+    // Where each path, and each name, is in `launches`.
+    let paths: Map<str, u64> = Map.new()
+    let names: Map<str, Vec<u64>> = Map.new()
+    add_launches(mut launches, mut paths, mut names, local.launches)
+    add_launches(mut launches, mut paths, mut names, remote.launches)
+    launches.sort_by { a, b => sort_key(a).cmp(sort_key(b)) }
+    keep_most_opened(mut launches)
+    Settings { hotkey: from.hotkey, suggest: from.suggest, at: from.at, launches, quicklinks: from.quicklinks }
+}
+
+/// Adds `more` to `launches`: one already there keeps the higher count, and
+/// learns its path.
+priv fn add_launches(mut launches: Vec<Launch>, mut paths: Map<str, u64>, mut names: Map<str, Vec<u64>>, more: Vec<Launch>) {
+    for l in more {
+        if !launch_fits(l) { continue }
+        if found_launch(launches, paths, names, l) is .Some(i) {
+            if l.count > launches[i].count { launches[i].count = l.count }
+            if launches[i].path.is_empty() && !l.path.is_empty() {
+                launches[i].path = l.path.clone()
+                paths.insert(l.path.clone(), i)
+            }
+            continue
+        }
+        let i = launches.len()
+        if !l.path.is_empty() { paths.insert(l.path.clone(), i) }
+        names.push_entry(l.name.clone(), i)
+        launches.push(l.clone())
+    }
+}
+
+/// The first of `launches` that is `l`: the same path, or the same name
+/// when either has no path.
+priv fn found_launch(launches: Vec<Launch>, paths: Map<str, u64>, names: Map<str, Vec<u64>>, l: Launch) -> Option<u64> {
+    let best: Option<u64> = if l.path.is_empty() { .None } else { paths.lookup(l.path) }
+    if names.get_view(l.name) is .Some(at) {
+        for i in at.view_of() {
+            if !l.path.is_empty() && !launches[i].path.is_empty() { continue }
+            if best is .Some(b) && b <= i { break }
+            best = .Some(i)
+            break
+        }
+    }
+    best
+}
+
+priv fn sort_key(l: Launch) -> view str { if l.path.is_empty() { l.name[..] } else { l.path[..] } }
+
+priv fn by_count(a: Launch, b: Launch) -> Ordering {
+    nl.launch_counts.order(sort_key(a), a.count, sort_key(b), b.count)
+}
+
+/// Past `launch_counts.MAX`, only the most opened stay, in key order.
+priv fn keep_most_opened(mut launches: Vec<Launch>) {
+    if launches.len() <= nl.launch_counts.MAX { return }
+    launches.sort_by { a, b => by_count(a, b) }
+    launches.truncate(nl.launch_counts.MAX)
+    launches.sort_by { a, b => sort_key(a).cmp(sort_key(b)) }
+}
+
+/// `s` encoded in at most `limit` bytes, or none when even without launches
+/// it is not. Too many launches drop the least opened, the same ones on every
+/// run (ties go to the later key).
+pub fn encode_within(s: Settings, limit: u64) -> Option<str> {
+    let out = s.clone()
+    let ranked = s.launches.clone()
+    ranked.sort_by { a, b => by_count(a, b) }
+    let keep = ranked.len()
+    loop {
+        let body = encode(out)
+        if body.len() <= limit { return .Some(body) }
+        if keep == 0 { return .None }
+        keep /= 2
+        ranked.truncate(keep)
+        out.launches = ranked.clone()
+        out.launches.sort_by { a, b => sort_key(a).cmp(sort_key(b)) }
+    }
+}
+
+pub fn same(a: Settings, b: Settings) -> bool {
+    if a.at != b.at || a.hotkey != b.hotkey || a.suggest != b.suggest || a.quicklinks != b.quicklinks { return false }
+    if a.launches.len() != b.launches.len() { return false }
+    for i in 0..a.launches.len() {
+        if a.launches[i].count != b.launches[i].count || !launch_same(a.launches[i], b.launches[i]) { return false }
+    }
+    true
+}
+
+priv fn launch_same(a: Launch, b: Launch) -> bool {
+    if !a.path.is_empty() && !b.path.is_empty() { a.path == b.path } else { a.name == b.name }
+}

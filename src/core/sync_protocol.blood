@@ -1,0 +1,41 @@
+/// The sync wire between a client (account.blood) and nanolight-server
+/// (src/server): a PUT of this machine's settings record (settings.blood) to
+/// `PATH`, answered with the record merged with the account's; a GET of
+/// `PATH` reads the account's record.
+namespace nl.sync_protocol
+
+pub const PATH: str = "/v1/sync"
+/// Answers "ok" without a token.
+pub const HEALTH_PATH: str = "/healthz"
+/// What goes before the account's token in the Authorization header.
+pub const BEARER_PREFIX: str = "Bearer "
+/// `FIRST_HEADER: 1` marks a machine's first sync with a server: the stored
+/// record wins. Header names match in any case.
+pub const FIRST_HEADER: str = "X-Nanolight-First"
+pub const FIRST_VALUE: str = "1"
+/// Of requests and replies alike.
+pub const CONTENT_TYPE: str = "application/json"
+
+/// A request body at most; a larger one is refused (413).
+pub const MAX_BODY: u64 = 262144
+/// A stored record at most: room for a merge of two whole requests.
+pub const MAX_STORED: u64 = 524288
+
+pub const ACCOUNT_MAX: u64 = 64
+
+/// An account name: `[a-z0-9_-]`, 1 to `ACCOUNT_MAX` of them, so it is safe
+/// as a file name.
+pub fn valid_account(name: str) -> bool {
+    if name.is_empty() || name.len() > ACCOUNT_MAX { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+test "an account name is short, lower case, and safe as a file name" {
+    assert valid_account("a".repeat(ACCOUNT_MAX)) && valid_account("a_b-1")
+    assert !valid_account("a".repeat(ACCOUNT_MAX + 1))
+    for name in ["", "Alice", "al ice", "../x", "a.json", "é"] { assert !valid_account(name) }
+}

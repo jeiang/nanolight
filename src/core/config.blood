@@ -1,0 +1,287 @@
+/// config.toml: what a person (or a Nix module) says Nanolight should
+/// start with. The file seeds the app's own settings and in-app changes
+/// win: each key's last-applied file value is kept in the store, and
+/// only a file value that differs from it is applied again (`seed`).
+namespace nl.config
+
+pub const MAX_BYTES: u64 = 1048576
+
+/// The file's keys. A key left out of the file is none, the app's own
+/// value standing, or else the default.
+pub struct Config {
+    hotkey: Option<str> = .None
+    suggestions: Option<bool> = .None
+    open_searches_in_browser: Option<bool> = .None
+    show_in_menu_bar: Option<bool> = .None
+    pop_to_root_seconds: u32 = 90
+    /// `[apps] extra_dirs`: scanned like /Applications (depth 1).
+    app_dirs: Vec<str> = []
+    /// `[script_commands] dirs`, besides the data folder's; absolute once loaded.
+    script_dirs: Vec<str> = []
+    /// Empty: the built-in ones.
+    quicklinks: Vec<nl.web.Quicklink> = []
+    clipboard: Clipboard = Clipboard {}
+    sync: Sync = Sync {}
+}
+
+pub struct Clipboard {
+    /// Seeds the app's own switch; none leaves it be.
+    enabled: Option<bool> = .None
+    /// 0: no age limit.
+    retention_days: u32 = 7
+    /// 0: no limit on the count (the store's size budget still applies).
+    max_entries: u32 = 1000
+    /// Return pastes text without its formatting; false copies the entry instead.
+    paste_plain_text: bool = true
+    /// Compared with an item's source, any case.
+    exclude_apps: Vec<str> = ["com.bitwarden.desktop", "com.yubico.yubioath"]
+}
+
+pub struct Sync {
+    /// Empty: syncing is off.
+    url: str = ""
+    /// The file that holds the bearer token.
+    token_file: str = ""
+}
+
+pub enum Loaded {
+    /// No file, and none was applied before: the defaults, which seed nothing.
+    Defaults
+    /// Read from a file: it seeds.
+    File(Config)
+    /// A file that cannot be read or is invalid, no file where one was applied before,
+    /// or a headless run: the retention and the exclude list are unknown, so clipboard
+    /// history records and prunes nothing, and nothing is seeded.
+    Unusable
+}
+
+/// The values in use: the file's, else the defaults. An unusable load knows no
+/// retention or count limit: only the clipboard store's fixed size budget prunes.
+pub fn Loaded.config(l: Loaded) -> Config {
+    match l {
+        .File(c) => c.clone()
+        .Defaults => Config {}
+        .Unusable => Config { clipboard: Clipboard { retention_days: 0, max_entries: 0 } }
+    }
+}
+
+/// Why a config can't be used; `line` is 0 for a wrong value.
+@derive(Eq, Show)
+pub struct Invalid { line: u64 = 0, msg: str }
+
+/// A config that can be used. `ignored` lists what the file has that the app
+/// leaves out (an unknown key, a dropped quicklink, a hotkey this system
+/// can't use).
+pub struct Parsed { config: Config, ignored: Vec<str> = [] }
+
+pub fn parse(text: str) -> Parsed fails { Invalid } {
+    let root = try { toml.parse(text)? } catch { toml.Error { line, msg, .. } => { fail Invalid { line, msg } } }
+    let ignored: Vec<str> = []
+    let c = Config {
+        hotkey: string(root, "", "hotkey")?
+        suggestions: flag(root, "", "suggestions")?
+        open_searches_in_browser: flag(root, "", "open_searches_in_browser")?
+        show_in_menu_bar: flag(root, "", "show_in_menu_bar")?
+        pop_to_root_seconds: whole(root, "", "pop_to_root_seconds")? ?? nl.screen.DEFAULT_POP_AFTER
+    }
+    if table(root, "apps")? is .Some(t) {
+        c.app_dirs = strings(t, "apps.", "extra_dirs")? ?? []
+        unknown(t, "apps.", ["extra_dirs"], mut ignored)
+    }
+    if table(root, "script_commands")? is .Some(t) {
+        c.script_dirs = strings(t, "script_commands.", "dirs")? ?? []
+        unknown(t, "script_commands.", ["dirs"], mut ignored)
+    }
+    if root.get("quicklinks") is .Some(v) { c.quicklinks = quicklinks(v, mut ignored)? }
+    if table(root, "clipboard")? is .Some(t) {
+        let d = Clipboard {}
+        c.clipboard = Clipboard {
+            enabled: flag(t, "clipboard.", "enabled")?
+            retention_days: whole(t, "clipboard.", "retention_days")? ?? d.retention_days
+            max_entries: whole(t, "clipboard.", "max_entries")? ?? d.max_entries
+            paste_plain_text: flag(t, "clipboard.", "paste_plain_text")? ?? d.paste_plain_text
+            exclude_apps: strings(t, "clipboard.", "exclude_apps")? ?? d.exclude_apps
+        }
+        let known: Vec<str> = ["enabled", "retention_days", "max_entries", "paste_plain_text", "exclude_apps"]
+        unknown(t, "clipboard.", known, mut ignored)
+    }
+    if table(root, "sync")? is .Some(t) {
+        c.sync = Sync {
+            url: string(t, "sync.", "url")? ?? ""
+            token_file: string(t, "sync.", "token_file")? ?? ""
+        }
+        unknown(t, "sync.", ["url", "token_file"], mut ignored)
+    }
+    unknown(root, "", [
+        "hotkey", "suggestions", "open_searches_in_browser", "show_in_menu_bar", "pop_to_root_seconds",
+        "apps", "script_commands", "quicklinks", "clipboard", "sync",
+    ], mut ignored)
+    if c.hotkey is .Some(h) {
+        if nl.keys.Choice.parse(h) is .None {
+            ignored.push("hotkey \"$h\" is not a shortcut this system can use")
+            c.hotkey = .None
+        }
+    }
+    Parsed { config: c, ignored }
+}
+
+priv fn bad(scope: str, key: str, what: str) -> Invalid { Invalid { msg: "$scope$key must be $what" } }
+
+priv fn flag(t: toml.Value, scope: str, key: str) -> Option<bool> fails { Invalid } {
+    match t.get(key) {
+        .None => .None
+        .Some(.Bool(v)) => .Some(v)
+        .Some(_) => fail bad(scope, key, "true or false")
+    }
+}
+
+priv fn string(t: toml.Value, scope: str, key: str) -> Option<str> fails { Invalid } {
+    match t.get(key) {
+        .None => .None
+        .Some(.Str(v)) => .Some(v.clone())
+        .Some(_) => fail bad(scope, key, "a string")
+    }
+}
+
+priv fn whole(t: toml.Value, scope: str, key: str) -> Option<u32> fails { Invalid } {
+    match t.get(key) {
+        .None => .None
+        .Some(.Int(v)) if v >= 0 && v <= std.u32.MAX.to_i64() => .Some(v.to_u32())
+        .Some(_) => fail bad(scope, key, "a whole number, 0 or more")
+    }
+}
+
+priv fn strings(t: toml.Value, scope: str, key: str) -> Option<Vec<str>> fails { Invalid } {
+    let .Some(v) = t.get(key) else { return .None }
+    let .Array(items) = v else { fail bad(scope, key, "a list of strings") }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str(s) = item else { fail bad(scope, key, "a list of strings") }
+        out.push(s.clone())
+    }
+    .Some(out)
+}
+
+priv fn table(t: toml.Value, key: str) -> Option<toml.Value> fails { Invalid } {
+    let v = t.get(key)
+    if v is .Some(x) && !(x is .Table(_)) { fail bad("", key, "a table") }
+    v
+}
+
+priv fn quicklinks(v: toml.Value, mut ignored: Vec<str>) -> Vec<nl.web.Quicklink> fails { Invalid } {
+    let what = "a list of tables ([[quicklinks]])"
+    let .Array(items) = v else { fail bad("", "quicklinks", what) }
+    let out: Vec<nl.web.Quicklink> = []
+    for i in 0..items.len() {
+        let t: view toml.Value = items[i]
+        if !(t is .Table(_)) { fail bad("", "quicklinks", what) }
+        let scope = "quicklinks."
+        let .Some(name) = string(t, scope, "name")? else { fail bad(scope, "name", "set, as a string") }
+        let .Some(url) = string(t, scope, "url")? else { fail bad(scope, "url", "set, as a string") }
+        if name.is_empty() || url.is_empty() { fail bad(scope, "name and url", "not empty") }
+        unknown(t, scope, ["name", "url", "keyword"], mut ignored)
+        let q = nl.web.Quicklink { name, url, keyword: string(t, scope, "keyword")? ?? "" }
+        if nl.settings.quicklink_problem(i, q) is .Some(why) {
+            ignored.push("quicklink \"${q.name}\": $why")
+        } else {
+            out.push(q)
+        }
+    }
+    out
+}
+
+/// A key nothing reads is most often a typo: say so.
+priv fn unknown(t: toml.Value, scope: str, known: Vec<str>, mut ignored: Vec<str>) {
+    let .Table(entries) = t else { return }
+    for e in entries {
+        if !known.contains(e.key) { ignored.push("unknown key $scope${e.key}") }
+    }
+}
+
+// ----- the file seeds, the app's own changes win -----
+
+/// Seeds from what was loaded. Only a file does: a missing one would forget what the
+/// app applied, and an unusable one (a headless run among them) says nothing reliable.
+pub fn apply(loaded: Loaded, now: i64) needs { nl.kv.Store, std.Log } {
+    if loaded is .File(c) { seed(c, now) }
+}
+
+/// Applies the file's values that changed since they were last applied, each value
+/// before its applied record. A changed key that syncs counts as a local change at
+/// `now`, so it syncs.
+priv fn seed(c: Config, now: i64) needs { nl.kv.Store, std.Log } {
+    // Unkept, the next start with no file uses the defaults.
+    let _ = nl.prefs.set_text(.ConfigSeen, "1")
+    let hotkey = seed_hotkey(c.hotkey)
+    let quicklinks = seed_quicklinks(c.quicklinks)
+    let synced = hotkey || quicklinks
+    for t in nl.toggles.ALL {
+        if seed_toggle(t, switched(c, t)) && t.row().syncs { synced = true }
+    }
+    // Unkept, the change still syncs at the next one.
+    if synced { let _ = nl.prefs.set_int(.SyncAt, now) }
+}
+
+/// What the file says of the switch `t`.
+priv fn switched(c: Config, t: nl.toggles.Toggle) -> Option<bool> {
+    match t {
+        .Suggest => c.suggestions
+        .Browser => c.open_searches_in_browser
+        .MenuBar => c.show_in_menu_bar
+        .Clipboard => c.clipboard.enabled
+        .Files | .Login => .None
+    }
+}
+
+/// Whether the file's `value` for `key` is new since it was last applied.
+priv fn fresh(key: str, value: str) -> bool needs { nl.kv.Store } {
+    nl.kv.Store.get(nl.prefs.applied_key(key)) != .Some(value.clone())
+}
+
+/// Records `value` as applied for `key`; only after the value itself was kept, so a
+/// failed write is tried again at the next start rather than lost.
+priv fn record(key: str, value: str) needs { nl.kv.Store, std.Log } {
+    let _ = nl.prefs.put(nl.prefs.applied_key(key), value)
+}
+
+/// A key left out of the file is forgotten, so putting its old value back
+/// applies it again.
+priv fn forget(key: str) needs { nl.kv.Store } { nl.kv.Store.remove(nl.prefs.applied_key(key)) }
+
+/// Applies the file's value for the switch `t` if it is new: whether it was.
+priv fn seed_toggle(t: nl.toggles.Toggle, value: Option<bool>) -> bool needs { nl.kv.Store, std.Log } {
+    let row = t.row()
+    let .Some(key) = row.config else { return false }
+    let .Some(pref) = row.pref else { return false }
+    let .Some(on) = value else {
+        forget(key)
+        return false
+    }
+    let text = if on { "1" } else { "0" }
+    if !fresh(key, text) || !nl.prefs.set_flag(pref, on) { return false }
+    record(key, text)
+    true
+}
+
+priv fn seed_hotkey(value: Option<str>) -> bool needs { nl.kv.Store, std.Log } {
+    let .Some(name) = value else {
+        forget("hotkey")
+        return false
+    }
+    // `parse` lets through only a hotkey this system can use.
+    let .Some(choice) = nl.keys.Choice.parse(name) else { return false }
+    if !fresh("hotkey", name) || !nl.prefs.set_hotkey(choice) { return false }
+    record("hotkey", name)
+    true
+}
+
+priv fn seed_quicklinks(value: Vec<nl.web.Quicklink>) -> bool needs { nl.kv.Store, std.Log } {
+    if value.is_empty() {
+        forget("quicklinks")
+        return false
+    }
+    let json = std.json.encode(value)
+    if !fresh("quicklinks", json) || !nl.prefs.set_text(.Quicklinks, json) { return false }
+    record("quicklinks", json)
+    true
+}

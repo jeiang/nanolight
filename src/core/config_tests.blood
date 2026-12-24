@@ -1,0 +1,190 @@
+namespace nl.config
+
+test "an empty file is the defaults" {
+    let c = parse("# nothing\n")?.config
+    assert c.hotkey is .None && c.suggestions is .None && c.show_in_menu_bar is .None
+    assert c.pop_to_root_seconds == 90 && c.quicklinks.is_empty()
+    assert c.clipboard.enabled is .None && c.clipboard.paste_plain_text
+    assert c.clipboard.retention_days == 7 && c.clipboard.exclude_apps.len() == 2
+    assert c.sync.url == ""
+}
+
+const EXAMPLE: str = """
+    hotkey = "ctrl_space"
+    suggestions = false
+    open_searches_in_browser = true
+    show_in_menu_bar = false
+    pop_to_root_seconds = 0
+
+    [apps]
+    extra_dirs = ["/Applications/Nix Apps"]
+
+    [script_commands]
+    dirs = ["/etc/nanolight/scripts", "/home/me/s"]
+
+    [[quicklinks]]
+    name = "DuckDuckGo"
+    url = "https://duckduckgo.com/?q={argument}"
+    keyword = "ddg"
+
+    [[quicklinks]]
+    name = "Google"
+    url = "https://www.google.com/search?q={argument}"
+
+    [clipboard]
+    enabled = false
+    retention_days = 30
+    max_entries = 50
+    paste_plain_text = false
+    exclude_apps = ["org.keepassxc.keepassxc"]
+
+    [sync]
+    url = "http://100.64.0.1:8890"
+    token_file = "/run/secrets/token"
+    """
+
+test "the whole example" {
+    let p = parse(EXAMPLE)?
+    assert p.ignored.is_empty()
+    let c = p.config
+    assert c.hotkey == .Some("ctrl_space") && c.suggestions == .Some(false)
+    assert c.open_searches_in_browser == .Some(true) && c.show_in_menu_bar == .Some(false)
+    assert c.pop_to_root_seconds == 0
+    assert c.app_dirs == ["/Applications/Nix Apps"] && c.script_dirs.len() == 2
+    assert [q.keyword.clone() for q in c.quicklinks] == ["ddg", ""]
+    assert c.clipboard.enabled == .Some(false) && !c.clipboard.paste_plain_text
+    assert c.clipboard.retention_days == 30 && c.clipboard.max_entries == 50
+    assert c.clipboard.exclude_apps == ["org.keepassxc.keepassxc"]
+    assert c.sync.url == "http://100.64.0.1:8890" && c.sync.token_file == "/run/secrets/token"
+}
+
+priv fn problem(text: str) -> Invalid {
+    try { let _ = parse(text)?; Invalid { line: 999, msg: "" } } catch { Invalid { line, msg } => Invalid { line, msg } }
+}
+
+test "bad files say what and where" {
+    assert problem("suggestions = true\nhotkey = \n").line == 2
+    assert problem("suggestions = \"yes\"\n") == Invalid { msg: "suggestions must be true or false" }
+    for text in [
+        "pop_to_root_seconds = -1\n", "pop_to_root_seconds = 1.5\n", "pop_to_root_seconds = 4294967296\n",
+        "apps = 3\n", "[apps]\nextra_dirs = [1]\n", "[apps]\nextra_dirs = \"/x\"\n", "quicklinks = [1]\n",
+        "[[quicklinks]]\nname = \"x\"\n", "[[quicklinks]]\nname = \"\"\nurl = \"u\"\n",
+        "[clipboard]\nretention_days = \"7\"\n", "hotkey = 1979-05-27\n",
+    ] {
+        let p = problem(text)
+        assert p.line == 0 && !p.msg.is_empty()
+    }
+}
+
+test "what the app leaves out is named" {
+    let p = parse("colour = 1\nsuggestions = false\n")?
+    assert p.config.suggestions == .Some(false) && p.ignored == ["unknown key colour"]
+    let q = parse("[clipboard]\nretention = 3\n[[quicklinks]]\nname = \"a\"\nurl = \"https://a/{argument}\"\nicon = \"x\"\n")?
+    assert q.ignored == ["unknown key quicklinks.icon", "unknown key clipboard.retention"]
+    let h = parse("hotkey = \"hyper_banana\"\nsuggestions = false\n")?
+    assert h.config.hotkey is .None && h.config.suggestions == .Some(false)
+    assert h.ignored.len() == 1 && h.ignored[0].contains("hyper_banana")
+    // A quicklink that is not http or https is dropped, the rest stay.
+    let l = parse("quicklinks = [{ name = \"Local\", url = \"file:///etc/passwd?{argument}\" }, { name = \"Ok\", url = \"https://a.example/?q={argument}\", keyword = \"a\" }]\n")?
+    assert [x.name.clone() for x in l.config.quicklinks] == ["Ok"] && l.ignored.len() == 1
+}
+
+priv fn kept(k: nl.prefs.Key) -> str needs { nl.kv.Store } { nl.prefs.text(k) ?? "none" }
+
+priv fn applied(key: str) -> str needs { nl.kv.Store } { nl.kv.Store.get(nl.prefs.applied_key(key)) ?? "none" }
+
+test "the file seeds once, then the app's own change wins" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        let file = Config {
+            hotkey: .Some("ctrl_space"), suggestions: .Some(false), open_searches_in_browser: .Some(true)
+            show_in_menu_bar: .Some(false)
+        }
+        seed(file, 1000)
+        assert nl.prefs.hotkey() == nl.keys.CTRL_SPACE
+        assert kept(.Suggest) == "0" && kept(.SearchesOut) == "1" && kept(.MenuBar) == "0" && kept(.SyncAt) == "1000"
+        // The person changes things in the app.
+        assert nl.prefs.set_hotkey(nl.keys.OPT_SPACE) && nl.prefs.set_flag(.Suggest, true)
+        assert nl.prefs.set_flag(.MenuBar, true) && nl.prefs.set_int(.SyncAt, 1500)
+        seed(file, 2000)
+        assert nl.prefs.hotkey() == nl.keys.OPT_SPACE
+        assert kept(.Suggest) == "1" && kept(.MenuBar) == "1" && kept(.SyncAt) == "1500"
+        let edited = file.clone()
+        edited.suggestions = .Some(true)
+        edited.hotkey = .Some("cmd_space")
+        seed(edited, 3000)
+        assert nl.prefs.hotkey() == nl.keys.CMD_SPACE
+        assert kept(.Suggest) == "1" && kept(.MenuBar) == "1" && kept(.SyncAt) == "3000"
+    }
+}
+
+test "a key removed from the file applies again when it comes back; an unsynced one moves no sync time" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        seed(Config { show_in_menu_bar: .Some(true) }, 10)
+        seed(Config { show_in_menu_bar: .Some(false) }, 20)
+        assert kept(.MenuBar) == "0" && kept(.SyncAt) == "none"
+        seed(Config { suggestions: .Some(false) }, 1)
+        assert nl.prefs.set_flag(.Suggest, true)
+        seed(Config {}, 2)
+        assert kept(.Suggest) == "1"
+        seed(Config { suggestions: .Some(false) }, 3)
+        assert kept(.Suggest) == "0" && kept(.SyncAt) == "3"
+    }
+}
+
+test "clipboard history's switch: the file seeds it, the app's choice wins, and it never syncs" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        let off = Config { clipboard: Clipboard { enabled: .Some(false) } }
+        seed(off, 7)
+        assert kept(.Clipboard) == "0" && kept(.SyncAt) == "none"
+        // Turned on in the app; the same file leaves it on.
+        assert nl.prefs.set_flag(.Clipboard, true)
+        seed(off, 8)
+        assert kept(.Clipboard) == "1"
+        // A file that leaves it out never changes it, and forgets the record.
+        assert nl.prefs.set_flag(.Clipboard, false)
+        seed(parse("[clipboard]\nmax_entries = 5\n")?.config, 9)
+        assert kept(.Clipboard) == "0" && applied("clipboard.enabled") == "none"
+    }
+}
+
+test "a value that cannot be written is not recorded as applied" {
+    provide { nl.kv.Store.Broken, std.Log.Null } {
+        assert !seed_toggle(.Suggest, .Some(false)) && !seed_hotkey(.Some("ctrl_space"))
+        assert applied("suggestions") == "none" && applied("hotkey") == "none"
+    }
+}
+
+test "a headless or unusable load seeds nothing and records nothing" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        apply(.Unusable, 1)
+        apply(.Defaults, 1)
+        assert !nl.prefs.has(.ConfigSeen) && !nl.prefs.has(.Suggest)
+        let unusable = Loaded.Unusable.config().clipboard
+        assert unusable.retention_days == 0 && unusable.max_entries == 0
+        assert Loaded.Defaults.config().clipboard.retention_days == 7
+        apply(.File(Config { suggestions: .Some(false) }), 1)
+        assert kept(.ConfigSeen) == "1" && kept(.Suggest) == "0"
+    }
+}
+
+test "quicklinks: a changed list is a local change now, an unchanged one leaves the app's alone" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        let ddg: Vec<nl.web.Quicklink> = [nl.web.Quicklink { name: "DDG", url: "https://duckduckgo.com/?q={argument}", keyword: "ddg" }]
+        seed(Config { quicklinks: ddg.clone() }, 100)
+        assert nl.prefs.quicklinks() == ddg && kept(.SyncAt) == "100"
+        // Sync brought another list; the same file leaves it, and the time, alone.
+        let kagi: Vec<nl.web.Quicklink> = [nl.web.Quicklink { name: "Kagi", url: "https://kagi.com/search?q={argument}" }]
+        nl.prefs.set_quicklinks(kagi)
+        assert nl.prefs.set_int(.SyncAt, 150)
+        seed(Config { quicklinks: ddg.clone() }, 200)
+        assert nl.prefs.quicklinks() == kagi && kept(.SyncAt) == "150"
+        let bing: Vec<nl.web.Quicklink> = [nl.web.Quicklink { name: "Bing", url: "https://bing.com/search?q={argument}" }]
+        seed(Config { quicklinks: bing.clone() }, 300)
+        assert nl.prefs.quicklinks() == bing && kept(.SyncAt) == "300"
+        // No list in the file touches nothing; an empty saved list is the defaults.
+        seed(Config {}, 400)
+        assert nl.prefs.quicklinks() == bing
+        nl.prefs.set_quicklinks([])
+        assert nl.prefs.quicklinks().is_empty()
+    }
+}

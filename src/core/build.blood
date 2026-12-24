@@ -1,0 +1,8 @@
+/// What this build is. A release writes its version here (tools/stamp.blood),
+/// and the Nix packages set `NIX`.
+namespace nl.build
+
+/// As the app shows it: X.Y.Z.
+pub const VERSION: str = "0.1.0"
+/// The Nix modules own the key, startup and updates: no updater, no login item.
+pub const NIX: bool = false

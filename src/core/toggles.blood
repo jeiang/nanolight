@@ -1,0 +1,76 @@
+/// The settings that are on or off, one row each: where it is kept, whether
+/// it syncs, where Settings lists it and whether this build shows it.
+/// Settings draws its switches from here, and config.blood's seeds take
+/// their sync from it.
+namespace nl.toggles
+
+@derive(Copy, Eq, Show)
+pub enum Toggle { Suggest, Files, Browser, Login, MenuBar, Clipboard }
+
+pub const ALL: [Toggle; 6] = [.Suggest, .Files, .Browser, .Login, .MenuBar, .Clipboard]
+
+/// Settings' group a switch is listed in, in `ALL`'s order.
+@derive(Copy, Eq)
+pub enum Section { Search, Machine, Clipboard }
+
+pub struct Row {
+    /// Its line in Settings.
+    title: str
+    section: Section
+    /// Where it is kept; none for what the system keeps.
+    pref: Option<nl.prefs.Key> = .None
+    /// Changed here, it syncs.
+    syncs: bool = false
+    /// Its key in config.toml, which seeds it.
+    config: Option<str> = .None
+}
+
+pub fn Toggle.row(t: Toggle) -> Row {
+    match t {
+        .Suggest => Row {
+            title: "Google Suggestions", section: .Search, pref: .Some(.Suggest), syncs: true, config: .Some("suggestions")
+        }
+        .Files => Row { title: "File Search", section: .Search, pref: .Some(.Files) }
+        .Browser => Row {
+            title: "Open Searches in Browser", section: .Search, pref: .Some(.SearchesOut)
+            config: .Some("open_searches_in_browser")
+        }
+        // The system keeps it.
+        .Login => Row { title: "Open at Login", section: .Machine }
+        .MenuBar => Row {
+            title: "Show in Menu Bar", section: .Machine, pref: .Some(.MenuBar), config: .Some("show_in_menu_bar")
+        }
+        .Clipboard => Row {
+            title: "Record Copied Items", section: .Clipboard, pref: .Some(.Clipboard), config: .Some("clipboard.enabled")
+        }
+    }
+}
+
+/// Whether this build shows it, `clip` when this system has clipboard
+/// history: a switch not shown is not loaded either.
+pub fn Toggle.present(t: Toggle, clip: bool) -> bool {
+    match t {
+        .Suggest => true
+        .Files => nl.platform.files()
+        .Browser => nl.platform.preview()
+        .Login => nl.platform.login_ui()
+        .MenuBar => nl.platform.tray()
+        .Clipboard => clip
+    }
+}
+
+/// As kept, or when nothing is: `owned`, its owner's say where it has
+/// one (the config's `[clipboard] enabled`), else the default. Off for what
+/// the system keeps.
+pub fn Toggle.kept(t: Toggle, owned: Option<bool>) -> bool needs { nl.kv.Store } {
+    let .Some(k) = t.row().pref else { return false }
+    if owned is .Some(unset) { nl.prefs.flag_or(k, unset) } else { nl.prefs.flag(k) }
+}
+
+test "history kept nowhere is as the config says: off stays off" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        assert !Toggle.Clipboard.kept(.Some(false)) && Toggle.Clipboard.kept(.None)
+        // Kept, the switch is what was kept, whatever the config says.
+        assert nl.prefs.set_flag(.Clipboard, true) && Toggle.Clipboard.kept(.Some(false))
+    }
+}

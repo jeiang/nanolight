@@ -1,0 +1,161 @@
+/// The app's own settings in the store: every key Nanolight keeps, its type
+/// and its default. A write that fails is logged and returns false.
+namespace nl.prefs
+
+@derive(Copy, Eq)
+pub enum Key {
+    /// Google's completions.
+    Suggest
+    /// Return opens searches in the browser.
+    SearchesOut
+    /// The menu bar icon.
+    MenuBar
+    /// Local file search, on this Mac only.
+    Files
+    /// Clipboard history records; the config's `[clipboard] enabled` seeds it.
+    Clipboard
+    Onboarded
+    /// The key that opens the panel: nl.keys.Choice's name.
+    Hotkey
+    /// The panel's tint: a palette theme's name.
+    Theme
+    /// The quicklinks in use, as JSON: the config's, or what sync last brought.
+    Quicklinks
+    /// When this machine last changed a synced setting (settings.blood's `at`).
+    SyncAt
+    /// The server this machine last synced with: a different one is a first sync again.
+    AccountSynced
+    /// How often each thing was opened: "<key>\t<count>" lines (launch_counts.blood).
+    Launches
+    Learning
+    /// Where file search looks, and what it leaves out.
+    FilesLocations
+    FilesExclusions
+    RatesAt
+    /// Left by a restart into an update: the version it was.
+    Updated
+    /// Set once a config file was applied; a later launch that finds none
+    /// must not fall back to the defaults (config.blood).
+    ConfigSeen
+}
+
+/// Every name is one an installed copy already keeps.
+pub fn Key.name(k: Key) -> str {
+    match k {
+        .Suggest => "nanolight.suggest"
+        .SearchesOut => "nanolight.searches_out"
+        .MenuBar => "nanolight.menu_bar"
+        .Files => "nanolight.files"
+        .Clipboard => "nanolight.clipboard.enabled"
+        .Onboarded => "nanolight.onboarded"
+        .Hotkey => "nanolight.hotkey"
+        .Theme => "nanolight.theme"
+        .Quicklinks => "nanolight.quicklinks"
+        .SyncAt => "nanolight.sync.at"
+        .AccountSynced => "nanolight.account.synced"
+        .Launches => "nanolight.launches"
+        .Learning => "nanolight.learning"
+        .FilesLocations => "nanolight.files.locations"
+        .FilesExclusions => "nanolight.files.exclusions"
+        .RatesAt => "nanolight.rates.at"
+        .Updated => "nanolight.updated"
+        .ConfigSeen => "nanolight.config.seen"
+    }
+}
+
+/// What a switch is when none is kept.
+priv fn Key.unset(k: Key) -> bool { k is .Suggest | .MenuBar | .Clipboard }
+
+/// Where config.blood keeps the file's last-applied value for its key `file_key`.
+pub fn applied_key(file_key: str) -> str { "nanolight.config.$file_key" }
+
+/// Writes `value` at `key`; false, and logged, when it could not be kept.
+pub fn put(key: str, value: str) -> bool needs { nl.kv.Store, std.Log } {
+    let kept = nl.kv.Store.set(key, value)
+    if !kept { std.Log.warn("nanolight: could not save $key") }
+    kept
+}
+
+pub fn text(k: Key) -> Option<str> needs { nl.kv.Store } { nl.kv.Store.get(k.name()) }
+
+pub fn set_text(k: Key, value: str) -> bool needs { nl.kv.Store, std.Log } { put(k.name(), value) }
+
+/// The switch at `k`, or its default when none is kept.
+pub fn flag(k: Key) -> bool needs { nl.kv.Store } { flag_or(k, k.unset()) }
+
+/// The switch at `k`, or `unset` when none is kept.
+pub fn flag_or(k: Key, unset: bool) -> bool needs { nl.kv.Store } {
+    match text(k) ?? "" {
+        "1" => true
+        "0" => false
+        _ => unset
+    }
+}
+
+pub fn set_flag(k: Key, on: bool) -> bool needs { nl.kv.Store, std.Log } { put(k.name(), if on { "1" } else { "0" }) }
+
+/// The number at `k`; 0 when none is kept, or it isn't one (logged).
+pub fn int(k: Key) -> i64 needs { nl.kv.Store, std.Log } {
+    let .Some(v) = text(k) else { return 0 }
+    let .Some(n) = (try std.num.parse_i64(v)).ok() else {
+        std.Log.warn("nanolight: ${k.name()} is not a number: \"$v\"")
+        return 0
+    }
+    n
+}
+
+pub fn set_int(k: Key, value: i64) -> bool needs { nl.kv.Store, std.Log } { put(k.name(), "$value") }
+
+pub fn has(k: Key) -> bool needs { nl.kv.Store } { text(k) is .Some(_) }
+
+pub fn remove(k: Key) needs { nl.kv.Store } { nl.kv.Store.remove(k.name()) }
+
+/// The key that opens the panel; ⌘Space (Alt Space on a PC) when none is
+/// kept, or one this OS can't take.
+pub fn hotkey() -> nl.keys.Choice needs { nl.kv.Store } {
+    nl.keys.Choice.parse(text(.Hotkey) ?? "") ?? nl.keys.CMD_SPACE
+}
+
+pub fn set_hotkey(c: nl.keys.Choice) -> bool needs { nl.kv.Store, std.Log } { set_text(.Hotkey, c.name()) }
+
+/// The quicklinks kept by the file or by sync; empty means the built-in ones,
+/// as does a list that cannot be read (logged).
+pub fn quicklinks() -> Vec<nl.web.Quicklink> needs { nl.kv.Store, std.Log } {
+    let .Some(json) = text(.Quicklinks) else { return [] }
+    try { std.json.decode<Vec<nl.web.Quicklink>>(json)? } catch { std.json.Bad { .. } => {
+        std.Log.warn("nanolight: ${Key.Quicklinks.name()} is not a quicklink list; using the built-in ones")
+        []
+    } }
+}
+
+/// Keeps `list` as the quicklinks in use; empty goes back to the built-in ones.
+pub fn set_quicklinks(list: Vec<nl.web.Quicklink>) needs { nl.kv.Store, std.Log } {
+    if list.is_empty() { return remove(.Quicklinks) }
+    let _ = set_text(.Quicklinks, std.json.encode(list))
+}
+
+test "a switch is on at \"1\", off at \"0\", and its default otherwise" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        assert flag(.Suggest) && !flag(.SearchesOut)
+        assert set_flag(.Suggest, false) && !flag(.Suggest)
+        let _ = nl.kv.Store.set(Key.Suggest.name(), "yes")
+        assert flag(.Suggest)
+        assert set_flag(.SearchesOut, true) && flag(.SearchesOut)
+        assert !flag_or(.Clipboard, false)
+    }
+}
+
+test "a number, the key and the quicklinks are kept as text, and fall back when garbled" {
+    provide { nl.kv.Store.Memory, std.Log.Null } {
+        assert int(.SyncAt) == 0
+        assert set_int(.SyncAt, 1500) && int(.SyncAt) == 1500
+        assert nl.kv.Store.get("nanolight.sync.at") == .Some("1500")
+        assert set_text(.SyncAt, "soon") && int(.SyncAt) == 0
+        assert hotkey() == nl.keys.CMD_SPACE
+        assert set_hotkey(nl.keys.CTRL_SPACE) && hotkey() == nl.keys.CTRL_SPACE
+        assert set_text(.Hotkey, "hyper_banana") && hotkey() == nl.keys.CMD_SPACE
+        set_quicklinks([nl.web.Quicklink { name: "A", url: "https://a/" }])
+        assert text(.Quicklinks) == .Some(r#"[{"name":"A","url":"https://a/","keyword":""}]"#)
+        assert set_text(.Quicklinks, "[{") && quicklinks().is_empty()
+    }
+}
