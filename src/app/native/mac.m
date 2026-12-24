@@ -246,12 +246,34 @@ uint32_t nl_hotkey(uint32_t code, uint32_t mods) {
 // Carbon grants a key another app holds: the system's table says instead.
 uint32_t nl_hotkey_taken(uint32_t code, uint32_t mods) { return 0; }
 
+// Has the keys while one is recorded: ui hands AppKit, and so its event
+// monitors, only the keys a view beside its own has.
+@interface NLKeys : NSView
+@end
+@implementation NLKeys
+- (BOOL)acceptsFirstResponder { return YES; }
+@end
+
 uint32_t nl_record(uint32_t on) {
     static id monitor;
+    static NLKeys *keys;
+    static NSResponder *before;
     if (!on) {
         if (monitor) [NSEvent removeMonitor:monitor];
         monitor = nil;
+        if (keys) [keys.window makeFirstResponder:before];
+        [keys removeFromSuperview];
+        keys = nil;
+        before = nil;
         return 0;
+    }
+    NSWindow *w = panel();
+    if (!w) return 0;
+    if (!keys) {
+        keys = [[NLKeys alloc] initWithFrame:NSZeroRect];
+        before = w.firstResponder;
+        [w.contentView addSubview:keys];
+        [w makeFirstResponder:keys];
     }
     if (!monitor) monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
         // What the key types without modifiers: "x" for ⌥X, not "≈".

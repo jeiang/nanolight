@@ -17,15 +17,24 @@ pub struct Palette {
     fill: ui.Color = ui.Color.clear()
 }
 
-/// `c` at `alpha` as it is meant to look, laid straight over the panel. ui
-/// blends light, not sRGB values: a sheer white would come out far brighter
-/// than meant, and over glass, whose layers the system blends in sRGB, pure
-/// white.
+/// `c` at `alpha` over the panel's fill, as sRGB values mix. ui blends light
+/// instead, in which a sheer white comes out far brighter than meant, and
+/// pure white over glass, whose layers the system mixes in sRGB.
 pub fn Palette.soft(p: Palette, c: ui.Color, alpha: f32) -> ui.Color {
     if !p.glass { return ui.Color.over_srgb(p.fill, c, alpha) }
-    // The light of the color's share, which the system then adds as it is.
-    let part = ui.Color.over_srgb(hex(BLACK), c, alpha)
-    ui.Color { r: part.r / alpha, g: part.g / alpha, b: part.b / alpha, a: alpha }
+    let under = ui.Color { r: p.fill.r * p.fill.a, g: p.fill.g * p.fill.a, b: p.fill.b * p.fill.a, a: 1.0 }
+    let meant = ui.Color.over_srgb(under, c, alpha)
+    ui.Color {
+        r: share(meant.r, under.r, alpha)
+        g: share(meant.g, under.g, alpha)
+        b: share(meant.b, under.b, alpha)
+        a: alpha
+    }
+}
+
+/// What a color must be for blending light to give `meant` over `under`.
+priv fn share(meant: f32, under: f32, alpha: f32) -> f32 {
+    std.num.max((meant - (1.0 - alpha) * under) / alpha, 0.0)
 }
 
 /// On, done: a switch, a copy, a free key.
