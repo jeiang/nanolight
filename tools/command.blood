@@ -1,0 +1,110 @@
+/// Running the system's own programs (codesign, tar, curl, osascript…), which
+/// are how a system signs, packs, fetches and checks an app; and what a tool
+/// says, line by line, between what they print.
+namespace nl.command
+
+/// Why a tool ends here.
+@derive(Eq, Show)
+pub struct Failed { why: str }
+
+/// What a program printed.
+pub struct Said {
+    /// It ran, and exited with 0.
+    ok: bool
+    out: str
+    err: str
+}
+
+/// What it printed, without the last newline.
+pub fn Said.line(s: Said) -> str { nl.text.trim_end(s.out, "\r\n").to_owned() }
+
+/// Both streams, as a terminal would show them.
+pub fn Said.all(s: Said) -> str { "${s.out}${s.err}" }
+
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) ?? () }
+
+priv fn passed(e: std.sys.Exit) -> bool { e is .Code { code: 0 } }
+
+/// Runs it with this tool's own output, as a line of a shell script would.
+pub fn run(program: str, args: Vec<str>) needs { std.sys.Process } fails { Failed } {
+    run_with(program, args, .None)?
+}
+
+/// The same, with all of `env` as its environment.
+pub fn run_with(program: str, args: Vec<str>, env: Option<Vec<str>>) needs { std.sys.Process } fails { Failed } {
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", env: env.clone(), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 })?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail Failed { why: "$program: ${kind.message()}" } }
+    }
+    if !passed(out.status) { fail Failed { why: "$program failed" } }
+}
+
+/// Runs it and keeps what it prints; one that can't start is not ok, and says why.
+pub fn ask(program: str, args: Vec<str>) -> Said needs { std.sys.Process } {
+    ask_within(program, args, 0)
+}
+
+/// The same, stopped after `seconds` (0: never).
+pub fn ask_within(program: str, args: Vec<str>, seconds: u64) -> Said needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run_status(std.sys.Command {
+            program: program.clone(), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: seconds * 1_000_000_000
+        })?
+        Said { ok: passed(out.status), out: out.stdout, err: out.stderr }
+    } catch {
+        std.sys.IoError { kind, .. } => Said { ok: false, out: "", err: "$program: ${kind.message()}\n" }
+    }
+}
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms.to_i64())) }
+
+/// Asks up to `tries` times, `pause_ms` apart, whether something holds.
+pub fn until(tries: u64, pause_ms: u64, holds: || -> bool) -> bool needs { std.sys.Clock } {
+    for i in 0..tries {
+        if holds() { return true }
+        if i + 1 < tries { sleep_ms(pause_ms) }
+    }
+    false
+}
+
+/// A fresh folder in /tmp, by its real path.
+pub fn temporary(name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let made = ask("mktemp", ["-d", "/tmp/$name.XXXXXX"])
+    if !made.ok { fail Failed { why: made.all() } }
+    let path = made.line()
+    std.sys.Fs.resolve(path) ?? path
+}
+
+pub fn fetch(url: str, to: str) needs { std.sys.Process } fails { Failed } {
+    run("curl", ["-fsSL", "--retry", "3", "-o", to.clone(), url.clone()])?
+}
+
+/// A file's bytes, for a sum or a copy.
+pub fn read(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.read_regular_bounded(path, 1 << 30)? } catch {
+        std.sys.IoError { kind, .. } => { fail Failed { why: "$path: ${kind.message()}" } }
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    std.text.from_utf8_lossy(read(path)?.view_of())
+}
+
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch {
+        std.sys.IoError { kind, .. } => { fail Failed { why: "$path: ${kind.message()}" } }
+    }
+}
+
+pub fn make_folder(path: str) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, .. } => { fail Failed { why: "$path: ${kind.message()}" } }
+    }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).ok() is .Some(_) }
+
+pub fn sha256(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    std.enc.hex_32(std.crypto.sha256(read(path)?.view_of()))
+}

@@ -1,0 +1,394 @@
+/// `verify-update vOLD vNEW`: what `verify-release` can't check without a
+/// screen, on a CI runner: the release used as a person uses it, from a clean
+/// Mac (the welcome; the key, a search, opening an app and a System Settings
+/// pane), the release before it updating itself to this one and coming back, and
+/// a feed that lies being refused.
+///
+/// It presses keys, shows windows, resets the app's settings and replaces
+/// /Applications/Nanolight.app, so it runs only on CI. A launcher started with
+/// `open` gets the environment `open --env` gives it, so the new copy, restarted
+/// by the updater, reads the real feed: vNEW must be the newest release, or it
+/// would update again. SHOTS is where its pictures go; TYPING_EXPECT is
+/// `verify-typing`'s.
+///
+/// Its key is ⌃⌥⌘N, one of its own: on a clean Mac Spotlight answers ⌘Space
+/// too, and takes the keys typed after it.
+namespace nl.verify_update
+
+const APP: str = "/Applications/Nanolight.app"
+const PROGRAM: str = "$APP/Contents/MacOS/nanolight"
+/// The defaults domain the app's settings are kept in: its bundle id.
+const DOMAIN: str = "dev.nanoui.nanolight"
+/// The key set, as the app keeps it, and as System Events presses it.
+const KEY: str = "key:45:6400:110"
+const PRESS_KEY: str = "key code 45 using {control down, option down, command down}"
+const PORT: u16 = 8765
+/// A version newer than any: only a lying feed could offer it.
+const LIE: str = "99.0.0"
+/// The app looks for an update this long after a launch, restarts into one once
+/// its panel has been away this long, and once nobody has touched the Mac this
+/// long though it is open (nl.app).
+const FIRST_CHECK_MS: u64 = 20_000
+const RESTART_IDLE_MS: u64 = 10_000
+const GONE_MS: u64 = 300_000
+
+priv struct Session {
+    old: str
+    new: str
+    work: str
+    shots: str
+    /// Where the updater keeps what it downloads.
+    cache: str
+    system: str
+}
+
+/// The newest release's feed, on GitHub.
+priv fn Session.feed(s: Session) -> str { "${nl.feed.URL}/${s.new}" }
+
+/// Where the updater leaves a version it took, checked and ready.
+priv fn Session.staged(s: Session, version: str) -> str { "${s.cache}/updates/$version" }
+
+priv fn Session.shot(s: Session, name: str) needs { std.sys.Process } {
+    let _ = nl.command.ask("screencapture", ["-x", "${s.shots}/${s.system}-$name.png"])
+}
+
+priv fn failed(why: str) -> nl.command.Failed { nl.command.Failed { why: "FAIL  $why" } }
+
+priv fn ok(what: str) needs { std.sys.Stdio } { nl.command.say("ok    $what") }
+
+pub fn verify(old: str, new: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.screen_seen.ci_only("verify-update presses keys and replaces the installed app")?
+    let home = std.sys.Env.var("HOME") ?? fail failed("no HOME")
+    let s = Session {
+        old: old.clone(), new: new.clone(), work: nl.command.temporary("nanolight-update")?, shots: nl.screen_seen.shots()?
+        cache: "$home/Library/Caches/Nanolight", system: nl.screen_seen.system()
+    }
+    defer {
+        let _ = nl.command.ask("pkill", ["-f", "^$PROGRAM"])
+        std.sys.Fs.remove_tree(s.work) ?? ()
+    }
+    errdefer s.explain(home)
+    s.first_launch()?
+    s.welcome()?
+    s.used()?
+    s.lies()?
+    s.put_away()?
+    s.left_open()?
+    nl.command.say("\n$old -> $new: all checks passed")
+}
+
+/// What a failure leaves to read: the app's log and its newest crash report.
+priv fn Session.explain(s: Session, home: str) needs { std.sys.Process, std.sys.Stdio } {
+    s.shot("failed")
+    let log = nl.command.ask("tail", ["-n", "20", "${s.work}/app.log"]).out
+    if !log.is_empty() { nl.command.say("--- the app's log\n$log") }
+    let reports = "$home/Library/Logs/DiagnosticReports"
+    for name in nl.command.ask("ls", ["-t", reports.clone()]).out.split("\n") {
+        if !name.contains("anolight") { continue }
+        nl.command.say("--- $reports/$name\n${nl.command.ask("head", ["-n", "60", "$reports/$name"]).out}")
+        return
+    }
+}
+
+// ----- the app, as the system sees it -----
+
+/// The running copy's process; "" when none runs.
+priv fn running() -> str needs { std.sys.Process } {
+    let found = nl.command.ask("pgrep", ["-f", "^$PROGRAM"])
+    found.out[..found.out.find("\n") ?? 0].clone()
+}
+
+priv fn installed() -> str needs { std.sys.Process } { nl.macos.version_of(APP) }
+
+/// A tag's update, downloaded once and unpacked into a folder of its own.
+priv fn Session.unpack(s: Session, tag: str) -> str needs { std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    let zip = "${s.work}/$tag.zip"
+    if !nl.command.exists(zip) { nl.command.fetch("${nl.feed.URL}/$tag/${nl.release.MAC}", zip)? }
+    let to = "${s.work}/unpacked"
+    std.sys.Fs.remove_tree(to) ?? ()
+    nl.command.make_folder(to)?
+    nl.command.run("ditto", ["-x", "-k", zip, to.clone()])?
+    "$to/Nanolight.app"
+}
+
+/// A tag, as a person drags it to Applications, on a clean Mac.
+priv fn Session.install(s: Session, tag: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    let _ = nl.command.ask("pkill", ["-f", "^$PROGRAM"])
+    if !nl.command.until(20, 500, { => running().is_empty() }) { fail failed("the app won't stop") }
+    std.sys.Fs.remove_tree(APP) ?? ()
+    std.sys.Fs.remove_tree(s.cache) ?? ()
+    let _ = nl.command.ask("defaults", ["delete", DOMAIN])
+    keep(.Hotkey, KEY)?
+    nl.command.run("ditto", [s.unpack(tag)?, APP])?
+    if installed() != nl.feed.version_of(tag) { fail failed("installed ${installed()}, not $tag") }
+}
+
+priv fn keep(key: nl.prefs.Key, value: str) needs { std.sys.Process } fails { nl.command.Failed } {
+    nl.command.run("defaults", ["write", DOMAIN, key.name(), "-string", value.clone()])?
+}
+
+/// Opens the app reading `feed`; its process.
+priv fn Session.launch(s: Session, feed: str) -> str needs { std.sys.Clock, std.sys.Process } fails { nl.command.Failed } {
+    nl.command.run("open", ["--stderr", "${s.work}/app.log", "--env", "NANOUI_UPDATE_FEED=$feed", APP])?
+    if !nl.command.until(60, 500, { => !running().is_empty() }) { fail failed("it never started") }
+    running()
+}
+
+/// Waits for `count` panels on screen, which means `what`.
+priv fn see(count: u64, what: str) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    if !nl.command.until(40, 250, { => nl.screen_seen.panels().len() == count }) {
+        fail failed("$what: ${nl.screen_seen.panels().len()} on screen, not $count")
+    }
+    ok(what)
+}
+
+/// Presses the app's key, and waits for what it does.
+priv fn key(count: u64, what: str) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.screen_seen.press(PRESS_KEY)?
+    see(count, what)?
+}
+
+priv fn enter() needs { std.sys.Process } fails { nl.command.Failed } { nl.screen_seen.press("key code 36")? }
+
+/// Types a search, and opens its first row: the app `name`.
+priv fn Session.opens(s: Session, words: str, name: str, shot: str) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.screen_seen.press("keystroke \"$words\"")?
+    nl.command.sleep_ms(3000)
+    s.shot(shot)
+    enter()?
+    if !nl.command.until(40, 250, { => nl.command.ask("pgrep", ["-x", name.clone()]).ok }) { fail failed("$name never opened") }
+    ok("Return opened $name")
+}
+
+priv fn trusted() needs { std.sys.Clock, std.sys.Process } fails { nl.command.Failed } {
+    if nl.macos.signed(APP) is .Some(seen) { fail failed("signature: $seen") }
+    if nl.macos.notarized(["-t", "exec"], APP) is .Some(seen) { fail failed("Gatekeeper: $seen") }
+    if nl.macos.stapled(APP) is .Some(_) { fail failed("no ticket stapled") }
+}
+
+// ----- a clean Mac's first launch -----
+
+priv fn Session.first_launch(s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.command.say("== ${s.new}, first launch")
+    s.install(s.new)?
+    let pid = s.launch(s.feed())?
+    see(1, "the welcome is on screen")?
+    // Past the first look for an update, which finds nothing newer: it has had
+    // its chance to update, or to die.
+    nl.command.sleep_ms(FIRST_CHECK_MS + 5000)
+    s.shot("first-launch")
+    if running() != pid { fail failed("${s.new} died soon after its first launch") }
+    if installed() != nl.feed.version_of(s.new) { fail failed("${s.new} replaced itself with ${installed()}") }
+    trusted()?
+    ok("${s.new} launches from a clean install and stays up")
+}
+
+/// The welcome's steps, as a new person goes through them.
+priv fn Session.welcome(s: Session) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    enter()?
+    nl.command.sleep_ms(1500)
+    s.shot("welcome-try-it")
+    key(0, "the welcome's key step: it closes")?
+    key(1, "the welcome's key step: it opens again")?
+    nl.command.sleep_ms(2000)
+    s.shot("welcome-done")
+    enter()?
+    if !nl.command.until(40, 250, { => nl.command.ask("defaults", ["read", DOMAIN, nl.prefs.Key.Onboarded.name()]).line() == "1" }) { fail failed("Return didn't finish the welcome") }
+    nl.command.sleep_ms(1000)
+    s.shot("welcome-finished")
+    ok("the welcome finishes")
+}
+
+// ----- used as a person uses it -----
+
+priv fn pane() -> str needs { std.sys.Process } {
+    nl.command.ask("osascript", ["-e", "tell application \"System Events\" to name of window 1 of process \"System Settings\""]).line()
+}
+
+priv fn Session.used(s: Session) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.command.say("== ${s.new}, used")
+    s.install(s.new)?
+    keep(.Onboarded, "1")?
+    let pid = s.launch(s.feed())?
+    see(0, "launched past the welcome, it stays out of the way")?
+    key(1, "the key shows it")?
+    key(0, "the key hides it")?
+    key(1, "the key shows it again")?
+    nl.command.sleep_ms(500)
+    nl.verify_typing.check(nl.verify_typing.CYCLES)?
+    s.opens("calculator", "Calculator", "used-search")?
+    see(0, "the panel goes as the app opens")?
+    let _ = nl.command.ask("pkill", ["-x", "Calculator"])
+    key(1, "the key shows it once more")?
+    nl.command.sleep_ms(500)
+    s.opens("login items", "System Settings", "used-pane-search")?
+    if !nl.command.until(40, 500, { => pane().contains("Login") }) {
+        fail failed("System Settings opened at \"${pane()}\", not Login Items")
+    }
+    s.shot("used-pane")
+    ok("System Settings opened at \"${pane()}\"")
+    let _ = nl.command.ask("pkill", ["-x", "System Settings"])
+    if running() != pid { fail failed("${s.new} died while being used") }
+    ok("${s.new} is still up")
+}
+
+// ----- a feed that lies -----
+
+/// A file in the feed's folder once its update was asked for.
+const ASKED: str = ".asked"
+
+/// A folder served as a release's feed.
+layer Feed(folder: str): http.App needs { std.sys.Fs } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        if path == "/${nl.release.MAC}" { std.sys.Fs.write("$folder/$ASKED", []) ?? () }
+        http.serve_file(std.path.OsPath.from_str(folder), path, req)
+    }
+}
+
+/// The control first: the same road, told the truth. Without it, a feed that
+/// nothing could get through would pass every refusal after it.
+priv fn Session.lies(s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.command.say("== ${s.old} takes the same feed, told the truth")
+    let version = nl.feed.version_of(s.new)
+    let _ = s.offer(s.make_feed("truth", version, .None, false)?)?
+    if !nl.command.exists(s.staged(version)) && installed() != version {
+        fail failed("it took nothing from a good feed: refusals here prove nothing")
+    }
+    ok("${s.old} took it")
+    s.refuses("a checksum that doesn't match", s.make_feed("sum", LIE, .Some("0".repeat(64)), false)?)?
+    s.refuses("a real build that isn't the version named", s.make_feed("name", LIE, .None, false)?)?
+    s.refuses("a build not signed by the team", s.make_feed("other", LIE, .None, true)?)?
+}
+
+/// A folder holding the new release's update and a feed naming it as `version`,
+/// with `sum` or its own. `resigned`: its app says that version too, and is
+/// signed by no team.
+priv fn Session.make_feed(s: Session, name: str, version: str, sum: Option<str>, resigned: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    let folder = "${s.work}/feed-$name"
+    nl.command.make_folder(folder)?
+    let app = s.unpack(s.new)?
+    if resigned {
+        nl.command.run("plutil", ["-replace", "CFBundleShortVersionString", "-string", version.clone(), "$app/Contents/Info.plist"])?
+        nl.command.run("codesign", ["--force", "--deep", "--sign", "-", app.clone()])?
+    }
+    let zip = "$folder/${nl.release.MAC}"
+    nl.command.run("ditto", ["-c", "-k", "--keepParent", app, zip.clone()])?
+    let named = if sum is .Some(given) { given.clone() } else { nl.command.sha256(zip)? }
+    nl.command.write("$folder/${nl.feed.MANIFEST}", nl.feed.manifest(version, [(nl.release.MAC, named)]))?
+    folder
+}
+
+/// The older copy reads the feed in `folder`, and downloads what it offers:
+/// the process it ran as.
+priv fn Session.offer(s: Session, folder: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { nl.command.Failed } {
+    s.install(s.old)?
+    let pid = s.launch("http://127.0.0.1:$PORT")?
+    let clock = std.time.Timer.start()
+    let at: Option<u64> = .None
+    try {
+        provide { Feed(folder) } {
+            http.serve_with(PORT, http.ServeOptions { tick_ms: .Some(500) }, { _ =>
+                let ms = clock.elapsed_ms()
+                if at is .None && nl.command.exists("$folder/$ASKED") { at = .Some(ms) }
+                // Once downloaded: time to check it, and to restart into it.
+                let enough = if at is .Some(then) { ms > then + RESTART_IDLE_MS + 15_000 } else { ms > 120_000 }
+                if enough { .Stop } else { .Continue }
+            })?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => { fail failed("the feed's server: ${kind.message()}") }
+        _ => { fail failed("the feed's server") }
+    }
+    if at is .None { fail failed("${s.old} never asked for the update") }
+    pid
+}
+
+/// What's wrong with it, and the feed: of a release newer than anything, so
+/// that nothing but this feed could change this copy.
+priv fn Session.refuses(s: Session, what: str, folder: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.command.say("== ${s.old} refuses: $what")
+    let pid = s.offer(folder)?
+    if installed() != nl.feed.version_of(s.old) { fail failed("took a bad update ($what): installed ${installed()}") }
+    if running() != pid { fail failed("${s.old} restarted or died on a bad update ($what)") }
+    // What it refuses it deletes; what it takes waits there, even in sight.
+    if nl.command.exists(s.staged(LIE)) { fail failed("kept a bad update ($what) in its cache") }
+    ok("${s.old} refused it, and kept nothing")
+}
+
+// ----- the update -----
+
+priv fn frontmost() -> str needs { std.sys.Process } fails { nl.command.Failed } {
+    nl.screen_seen.script("tell application \"System Events\" to name of first process whose frontmost is true")?
+}
+
+/// The update nearly everyone gets: the panel put away, another app in front.
+/// It restarts once its panel has been away a while, and nobody sees it.
+priv fn Session.put_away(s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.command.say("== ${s.old} updates itself to ${s.new}, panel put away")
+    s.install(s.old)?
+    keep(.Onboarded, "1")?
+    let old = s.launch(s.feed())?
+    key(1, "the key shows it")?
+    key(0, "the key hides it")?
+    nl.command.say("      with the panel hidden, in front: ${frontmost()?}")
+    let version = nl.feed.version_of(s.new)
+    // With nothing else taking the front yet: does it go by itself?
+    if !nl.command.until(26, 2000, { => installed() == version }) {
+        nl.command.say("      not updated after 50 s with the panel hidden; now another app comes in front")
+        let _ = nl.screen_seen.script("tell application \"Finder\" to activate")?
+        nl.command.sleep_ms(1000)
+        nl.command.say("      in front: ${frontmost()?}")
+    }
+    s.updated(old, FIRST_CHECK_MS + RESTART_IDLE_MS + 60_000)?
+    see(0, "it came back out of sight")?
+    if std.text.ascii_lower_str(frontmost()?) == "nanolight" { fail failed("it came back in front") }
+    key(1, "the updated copy's key shows the panel")?
+    nl.command.sleep_ms(1000)
+    s.shot("updated")
+    ok("${s.new} answers its key")
+}
+
+/// Left open, on the welcome: in sight, it waits for nobody to be at the Mac,
+/// and comes back as it was.
+priv fn Session.left_open(s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    nl.command.say("== ${s.old} updates itself to ${s.new}, left open")
+    s.install(s.old)?
+    let old = s.launch(s.feed())?
+    see(1, "the welcome is on screen")?
+    s.updated(old, GONE_MS + 180_000)?
+    see(1, "it came back where it was")?
+    s.shot("updated-left-open")
+}
+
+/// Waits for the copy that ran as `old` to update, and checks what must be true
+/// of an update that is done.
+priv fn Session.updated(s: Session, old: str, within_ms: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let version = nl.feed.version_of(s.new)
+    let clock = std.time.Timer.start()
+    while installed() != version {
+        if clock.elapsed_ms() > within_ms { fail failed("still ${installed()} after ${within_ms / 1000} s") }
+        if running().is_empty() { fail failed("${s.old} died before updating") }
+        nl.command.sleep_ms(2000)
+    }
+    ok("swapped in ${s.new} after ${clock.elapsed_ms() / 1000} s")
+    if !nl.command.until(60, 1000, { => !running().is_empty() && running() != old }) { fail failed("${s.new} didn't come back after the update") }
+    let pid = running()
+    ok("came back on its own, as ${s.new}")
+    // Past its own first look: it must not update, or restart, again.
+    nl.command.sleep_ms(FIRST_CHECK_MS + 10_000)
+    if running() != pid { fail failed("${s.new} died or restarted after updating") }
+    if installed() != version { fail failed("went on to ${installed()} after updating") }
+    let said = nl.command.ask(PROGRAM, ["--version"]).line()
+    if said != "nanolight $version" { fail failed("the program says $said") }
+    trusted()?
+    if nl.command.ask("xattr", ["-r", APP]).out.contains("com.apple.quarantine") {
+        fail failed("the update came quarantined: macOS would ask on its next launch")
+    }
+    for e in std.sys.Fs.list("/Applications") ?? [] {
+        if e.name.starts_with(".Nanolight") { fail failed("left a copy in Applications: ${e.name}") }
+    }
+    if nl.command.exists(s.staged(version)) { fail failed("left the update in its cache") }
+    ok("the update is notarized, unquarantined, and left nothing behind")
+}

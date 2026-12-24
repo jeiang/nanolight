@@ -1,0 +1,177 @@
+/// `package VERSION`: this system's files of a release, in `nl.feed.FOLDER`.
+///
+///   nanolight-macos-arm64.dmg         the app, to drag to Applications
+///   nanolight-macos-arm64.zip         the app, which the Mac's updater fetches
+///   nanolight-windows-x86_64.zip      nanolight.exe
+///   nanolight-linux-x86_64.tar.gz     nanolight, nanolight.desktop, nanolight.png
+///   nanolight-linux-aarch64.tar.gz    the same, for 64-bit Arm
+///   nanolight-*-symbols.*             each build's debug symbols
+///
+/// Blood links on the system it builds for, so each is made on its own, and
+/// `feed` then writes what the release's page needs beside them.
+///
+/// A Windows or Linux archive holds one folder, nanolight-VERSION-OS-CPU, where
+/// the updater finds the program.
+///
+/// The Mac's app is signed with $$CODESIGN_IDENTITY when it is set, else ad
+/// hoc, and notarized too when $$NOTARY_PROFILE is (saved with `xcrun
+/// notarytool store-credentials`), or $$NOTARY_KEY_PATH, $$NOTARY_KEY_ID and
+/// $$NOTARY_ISSUER_ID (an App Store Connect API key). Only a build signed by a
+/// team updates itself.
+namespace nl.packaging
+
+/// What is built, before it is packed.
+const BUILT: str = "out/build"
+const VERSION_FILE: str = "src/core/build.blood"
+
+/// `app [VERSION]`: out/Nanolight.app, for /Applications.
+pub fn app(version: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    if !nl.platform.mac() { fail nl.command.Failed { why: "the app is made on a Mac" } }
+    let to = "out/Nanolight.app"
+    fresh(BUILT)?
+    bundle(version, to)?
+    nl.macos.sign(to, .None)?
+}
+
+pub fn package(version: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    fresh(BUILT)?
+    fresh(nl.feed.FOLDER)?
+    match std.os.target() {
+        .MacOs => mac(version)?
+        .Windows => pc(version, Pc { system: "windows-x86_64", program: "nanolight.exe", symbols: "nanolight.pdb", kind: "zip" })?
+        _ => pc(version, Pc { system: if std.os.host_cpu() == .Aarch64 { "linux-aarch64" } else { "linux-x86_64" }, program: "nanolight", symbols: "nanolight.debug", kind: "tar.gz" })?
+    }
+}
+
+priv fn fresh(folder: str) needs { std.sys.Fs } fails { nl.command.Failed } {
+    std.sys.Fs.remove_tree(folder) ?? ()
+    nl.command.make_folder(folder)?
+}
+
+priv fn copy(from: str, to: str) needs { std.sys.Fs } fails { nl.command.Failed } {
+    try { let _ = std.sys.Fs.copy_file(from, to)? } catch {
+        std.sys.IoError { path, kind } => { fail nl.command.Failed { why: "$path: ${kind.message()}" } }
+    }
+}
+
+/// Builds the program as `version`, with its debug symbols, for every computer
+/// a release promises rather than this one.
+priv fn build(version: str, to: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    for i in 0..version.len() {
+        let b = version.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { fail nl.command.Failed { why: "\"$version\" is no version" } }
+    }
+    let source = nl.command.read_text(VERSION_FILE)?
+    let stamped = source.replace("\"${nl.build.VERSION}\"", "\"$version\"")
+    if !stamped.contains("VERSION: str = \"$version\"") { fail nl.command.Failed { why: "$VERSION_FILE has no version to replace" } }
+    nl.command.write(VERSION_FILE, stamped)?
+    defer { std.sys.Fs.write(VERSION_FILE, std.bytes.of_str(source)) ?? () }
+    let set: Vec<(str, str)> = [("BLOOD_CPU", "generic")]
+    if nl.platform.mac() { set.push(("MACOSX_DEPLOYMENT_TARGET", nl.macos.MINIMUM)) }
+    let env = ["$name=$value" for (name, value) in set]
+    for (name, value) in std.sys.Env.vars() {
+        if set.find({ s => s.0 == name }) is .None { env.push("$name=$value") }
+    }
+    nl.command.run_with("blood", ["build", "nl.main.main", "--symbols", "-o", to.clone()], .Some(env))?
+}
+
+// ----- the Mac -----
+
+/// The app at `to`, unsigned; its program keeps its symbols.
+priv fn bundle(version: str, to: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    let built = std.path.join(BUILT, "nanolight")
+    build(version, built)?
+    if nl.macos.for_minimum(built) is .Some(seen) { fail nl.command.Failed { why: "not built for macOS ${nl.macos.MINIMUM}: $seen" } }
+    fresh(to)?
+    nl.command.make_folder("$to/Contents/MacOS")?
+    nl.command.make_folder("$to/Contents/Resources")?
+    copy(built, "$to/Contents/MacOS/nanolight")?
+    copy("macos/AppIcon.icns", "$to/Contents/Resources/AppIcon.icns")?
+    // Copied first: a new file would be its maker's alone to read.
+    let plist = "$to/Contents/Info.plist"
+    copy("macos/Info.plist", plist)?
+    nl.command.write(plist, nl.command.read_text(plist)?.replace("@version@", version))?
+}
+
+/// notarytool's arguments for the credentials there are.
+priv fn credentials() -> Option<Vec<str>> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NOTARY_PROFILE") is .Some(profile) { return .Some(["--keychain-profile", profile]) }
+    let key = std.sys.Env.var_non_empty("NOTARY_KEY_PATH")?
+    .Some(["--key", key, "--key-id", std.sys.Env.var("NOTARY_KEY_ID") ?? "", "--issuer", std.sys.Env.var("NOTARY_ISSUER_ID") ?? ""])
+}
+
+priv fn mac(version: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let identity = std.sys.Env.var_non_empty("CODESIGN_IDENTITY")
+    let notary: Option<Vec<str>> = if identity is .Some(_) { credentials() } else { .None }
+    let app = std.path.join(BUILT, "Nanolight.app")
+    bundle(version, app)?
+    // Both keep the build's UUID, which ties a crash's report to its symbols.
+    zipped("$BUILT/nanolight.dSYM", "${nl.feed.FOLDER}/nanolight-macos-arm64-symbols.zip")?
+    nl.command.run("xcrun", ["strip", "$app/Contents/MacOS/nanolight"])?
+    nl.macos.sign(app, identity)?
+    if notary is .Some(n) {
+        let upload = "$BUILT/upload.zip"
+        zipped(app, upload)?
+        nl.macos.notarize(upload, n)?
+        nl.macos.staple(app)?
+    }
+    let image = "${nl.feed.FOLDER}/${nl.feed.IMAGE}"
+    let stage = "$BUILT/image"
+    nl.command.make_folder(stage)?
+    nl.command.run("ditto", [app.clone(), "$stage/Nanolight.app"])?
+    nl.command.run("ln", ["-s", "/Applications", "$stage/Applications"])?
+    nl.command.run("hdiutil", ["create", "-quiet", "-volname", "Nanolight", "-srcfolder", stage, "-fs", "HFS+", "-format", "UDZO", "-ov", image.clone()])?
+    nl.macos.sign(image, identity)?
+    if notary is .Some(n) {
+        nl.macos.notarize(image, n)?
+        nl.macos.staple(image)?
+    }
+    zipped(app, "${nl.feed.FOLDER}/${nl.release.MAC}")?
+    nl.command.run("codesign", ["--verify", "--strict", "--verbose=2", app.clone()])?
+    nl.command.run("hdiutil", ["verify", "-quiet", image.clone()])?
+    if notary is .None { return }
+    for path in [app, image] {
+        if nl.macos.stapled(path) is .Some(seen) { fail nl.command.Failed { why: "no ticket stapled to $path: $seen" } }
+    }
+}
+
+priv fn zipped(path: str, to: str) needs { std.sys.Process } fails { nl.command.Failed } {
+    nl.command.run("ditto", ["-c", "-k", "--keepParent", path.clone(), to.clone()])?
+}
+
+// ----- Windows and Linux -----
+
+priv struct Pc { system: str, program: str, symbols: str, kind: str }
+
+priv fn pc(version: str, p: Pc) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    let built = std.path.join(BUILT, p.program)
+    build(version, built)?
+    let folder = "nanolight-$version-${p.system}"
+    let debug = std.path.join(BUILT, p.symbols)
+    if !nl.platform.windows() {
+        copy(built, debug)?
+        nl.command.run("strip", [built.clone()])?
+    }
+    let files: Vec<(str, str)> = [(built, p.program.clone())]
+    if !nl.platform.windows() {
+        files.push(("tools/nanolight.desktop", "nanolight.desktop"))
+        files.push(("src/icon-256.png", "nanolight.png"))
+    }
+    packed(files, folder, "nanolight-${p.system}.${p.kind}")?
+    packed([(debug, p.symbols.clone())], folder, "nanolight-${p.system}-symbols.${p.kind}")?
+}
+
+/// `files`, each by its name in `folder`, as the archive `name`.
+priv fn packed(files: Vec<(str, str)>, folder: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    let stage = std.path.join(BUILT, "stage")
+    fresh(stage)?
+    nl.command.make_folder(std.path.join(stage, folder))?
+    for (from, to) in files { copy(from, std.path.join(std.path.join(stage, folder), to))? }
+    let out = std.path.join(nl.feed.FOLDER, name)
+    if nl.platform.windows() {
+        // Windows' own tar writes a zip too; another on the PATH may not.
+        nl.command.run("C:\\Windows\\System32\\tar.exe", ["-C", stage, "-a", "-cf", out, folder.clone()])?
+    } else {
+        nl.command.run("tar", ["-C", stage, "--owner=0", "--group=0", "-czf", out, folder.clone()])?
+    }
+}

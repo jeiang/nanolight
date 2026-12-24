@@ -1,0 +1,106 @@
+/// The Mac's trust in a release, in one place: the team that signs it, signing
+/// and notarizing it, and checking each as the system does. The work is the
+/// system's: codesign, notarytool, stapler and spctl.
+namespace nl.macos
+
+/// The team every release is signed by. The updater refuses any other.
+pub const TEAM: str = "P5U52CGYGW"
+/// The oldest macOS the app is built for, as Info.plist and vtool say it.
+pub const MINIMUM: str = "14.0"
+/// Apple's service with the tickets drops the connection now and then, though
+/// the notarization succeeded.
+const TRIES: u64 = 5
+const PAUSE_MS: u64 = 10_000
+
+/// Signs with a "Developer ID Application" identity of the keychain; without
+/// one ad hoc: Gatekeeper asks once, and the app can't update itself.
+pub fn sign(path: str, identity: Option<str>) needs { std.sys.Process } fails { nl.command.Failed } {
+    let args: Vec<str> = if identity is .Some(name) {
+        ["--force", "--timestamp", "--options", "runtime", "--sign", name.clone(), path.clone()]
+    } else {
+        ["--force", "--sign", "-", path.clone()]
+    }
+    nl.command.run("codesign", args)?
+}
+
+/// `credentials`: notarytool's arguments for them.
+pub fn notarize(path: str, credentials: Vec<str>) needs { std.sys.Process } fails { nl.command.Failed } {
+    let args: Vec<str> = ["notarytool", "submit", path.clone(), "--wait"]
+    for c in credentials { args.push(c.clone()) }
+    nl.command.run("xcrun", args)?
+}
+
+/// Staples Apple's ticket to it.
+pub fn staple(path: str) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    for i in 1..=TRIES {
+        let said = nl.command.ask("xcrun", ["stapler", "staple", path.clone()])
+        if said.ok { return }
+        nl.command.say("stapling $path failed (try $i): ${said.all()}")
+        nl.command.sleep_ms(i * PAUSE_MS)
+    }
+    fail nl.command.Failed { why: "$path has no ticket stapled" }
+}
+
+// ----- the checks: each gives what it saw, or none when it holds -----
+
+/// A ticket is stapled to it.
+pub fn stapled(path: str) -> Option<str> needs { std.sys.Clock, std.sys.Process } {
+    let seen = ""
+    for i in 1..=TRIES {
+        let said = nl.command.ask("xcrun", ["stapler", "validate", path.clone()])
+        if said.ok { return .None }
+        seen = said.all()
+        if i < TRIES { nl.command.sleep_ms(i * PAUSE_MS) }
+    }
+    .Some(seen)
+}
+
+/// The program is built for `MINIMUM`.
+pub fn for_minimum(program: str) -> Option<str> needs { std.sys.Process } {
+    let said = nl.command.ask("vtool", ["-show-build", program.clone()])
+    for line in said.out.split("\n") { if line.ends_with("minos $MINIMUM") { return .None } }
+    .Some(said.all())
+}
+
+/// A strict signature by `TEAM`, hardened and timestamped.
+pub fn signed(path: str) -> Option<str> needs { std.sys.Process } {
+    let verified = nl.command.ask("codesign", ["--verify", "--deep", "--strict", path.clone()])
+    if !verified.ok { return .Some(verified.all()) }
+    let info = nl.command.ask("codesign", ["-dv", "--verbose=2", path.clone()]).all()
+    if !info.contains("TeamIdentifier=$TEAM") { return .Some("no TeamIdentifier=$TEAM in:\n$info") }
+    if !hardened(info) { return .Some("no flags=…runtime in:\n$info") }
+    if !info.contains("Timestamp=") { return .Some("no Timestamp= in:\n$info") }
+    .None
+}
+
+/// codesign's flags name the hardened runtime.
+priv fn hardened(info: str) -> bool {
+    for line in info.split("\n") {
+        if (try line.find("flags=")).ok() is .Some(at) && line[at..].contains("runtime") { return true }
+    }
+    false
+}
+
+/// Gatekeeper takes it as notarized and signed by `TEAM`: "accepted" alone
+/// would pass on a Mac with Gatekeeper off. `assess`: spctl's arguments for
+/// what it is, before the path.
+pub fn notarized(assess: Vec<str>, path: str) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-a", "-vvv"]
+    for a in assess { args.push(a.clone()) }
+    args.push(path.clone())
+    let said = nl.command.ask("spctl", args)
+    let text = said.all()
+    if said.ok && text.contains("source=Notarized Developer ID") && text.contains("($TEAM)") { .None } else { .Some(text) }
+}
+
+/// The version an app's Info.plist says; "" when it says none.
+pub fn version_of(app: str) -> str needs { std.sys.Process } {
+    let plist = std.path.join(app, "Contents/Info.plist")
+    let said = nl.command.ask("plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", plist])
+    if said.ok { said.line() } else { "" }
+}
+
+test "the hardened runtime is read from codesign's flags, and only there" {
+    assert hardened("Identifier=x\nCodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1\n")
+    assert !hardened("CodeDirectory v=20400 size=1 flags=0x0(none) hashes=1") && !hardened("runtime=1 flags=0x0(none)")
+}

@@ -1,0 +1,172 @@
+/// `verify-release vX.Y.Z`: checks a published release as someone who downloads
+/// it gets it: the update feed agrees with the files, Apple's ticket is stapled
+/// to each, Gatekeeper takes them with the quarantine a browser leaves, and the
+/// signed app runs and draws. Safe on a developer's Mac: files stay in a
+/// temporary folder, the app draws one picture without a window (it reads no
+/// settings, and writes none), and what is quarantined is assessed, never run.
+/// `verify-update` does what this can't: launches and updates for real.
+namespace nl.verify_release
+
+/// A release that hangs fails instead of being waited for.
+const DRAW_S: u64 = 60
+const WIDTH_MIN: u32 = 100
+const PICTURE_MIN: u64 = 4096
+/// The last release nanoui drew, which has nanoui's flag for a picture.
+const LAST_NANOUI: str = "0.3.0"
+const APP: str = "Nanolight.app"
+
+priv struct Verifier { tag: str, version: str, work: str, fails: u64 = 0 }
+
+/// `name` in the folder the release was downloaded to.
+priv fn Verifier.got(v: Verifier, name: str) -> str { "${v.work}/dl/$name" }
+
+/// Says whether a check held, and what it saw when it didn't.
+priv fn Verifier.check(mut v: Verifier, name: str, seen: Option<str>) needs { std.sys.Stdio } {
+    let .Some(text) = seen else { return nl.command.say("ok    $name") }
+    nl.command.say("FAIL  $name")
+    let shown = nl.text.trim_end(text, "\n").to_owned()
+    for line in shown.split("\n") { nl.command.say("      $line") }
+    v.fails += 1
+}
+
+pub fn verify(tag: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let v = Verifier { tag: tag.clone(), version: nl.feed.version_of(tag), work: nl.command.temporary("nanolight-verify")? }
+    defer {
+        // Nothing is mounted when it failed before that.
+        let _ = nl.command.ask("hdiutil", ["detach", "${v.work}/mnt", "-quiet", "-force"])
+        std.sys.Fs.remove_tree(v.work) ?? ()
+    }
+    for name in ["dl", "mnt", "home", "zip", "installed"] { nl.command.make_folder("${v.work}/$name")? }
+    let base = "${nl.feed.URL}/$tag"
+    nl.command.say("== $tag from $base")
+    let side = "${nl.feed.IMAGE}${nl.feed.SUM}"
+    let names: Vec<str> = [nl.feed.MANIFEST, nl.feed.IMAGE, side]
+    for name in nl.feed.UPDATES {
+        names.push(name.clone())
+        if name != nl.release.MAC { names.push("$name${nl.feed.SUM}") }
+    }
+    for name in names { nl.command.fetch("$base/$name", v.got(name))? }
+    v.feed()?
+    v.image()?
+    v.installed()?
+    v.update()?
+    nl.command.say("")
+    if v.fails > 0 { fail nl.command.Failed { why: "$tag: ${v.fails} check(s) FAILED" } }
+    nl.command.say("$tag: all checks passed")
+}
+
+// ----- the feed -----
+
+priv fn Verifier.feed(mut v: Verifier) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let manifest = nl.command.read_text(v.got(nl.feed.MANIFEST))?
+    for name in nl.feed.UPDATES {
+        let sum = nl.command.sha256(v.got(name))?
+        let named = nl.release.parse_manifest(manifest, name)
+        v.check("manifest names ${v.version}'s $name, by its sum", if named is .Some(r) && r.version == v.version && r.sha256 == sum {
+            .None
+        } else {
+            .Some("the file is $sum, the manifest $manifest")
+        })
+    }
+    let summed: Vec<str> = [nl.feed.IMAGE]
+    for name in nl.feed.UPDATES { if name != nl.release.MAC { summed.push(name.clone()) } }
+    for name in summed {
+        let said = nl.feed.sum_in(nl.command.read_text(v.got("$name${nl.feed.SUM}"))?)
+        let sum = nl.command.sha256(v.got(name))?
+        v.check("${nl.feed.SUM} of $name", if said == sum { .None } else { .Some("it says $said, the file is $sum") })
+    }
+    for (name, program) in [(nl.release.WINDOWS, "nanolight.exe"), (nl.release.LINUX_X86, "nanolight"), (nl.release.LINUX_ARM, "nanolight")] {
+        // Where the updater looks for it.
+        let system = name["nanolight-".len()..name.len() - (if name.ends_with(".zip") { ".zip" } else { ".tar.gz" }).len()].clone()
+        let wanted = "nanolight-${v.version}-$system/$program"
+        let held = nl.command.ask("tar", ["-tf", v.got(name)]).out
+        v.check("$name holds the program", if held.split("\n").contains(wanted) { .None } else { .Some("no $wanted in:\n$held") })
+    }
+}
+
+// ----- the disk image, the app dragged from it, and the update -----
+
+/// The quarantine a browser leaves.
+priv fn quarantine(path: str) needs { std.sys.Clock, std.sys.Process } fails { nl.command.Failed } {
+    let now = nl.command.ask("printf", ["%x", "${std.sys.Clock.wall().ns / 1_000_000_000}"]).line()
+    nl.command.run("xattr", ["-r", "-w", "com.apple.quarantine", "0083;$now;Safari;${nl.command.ask("uuidgen", []).line()}", path.clone()])?
+}
+
+/// It exits with 0; what it printed, when it doesn't.
+priv fn runs(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let said = nl.command.ask(program, args)
+    if said.ok { .None } else { .Some(said.all()) }
+}
+
+priv fn Verifier.says(v: Verifier, app: str) -> Option<str> needs { std.sys.Process } {
+    let said = nl.macos.version_of(app)
+    if said == v.version { .None } else { .Some("Info.plist says $said") }
+}
+
+priv fn Verifier.image(mut v: Verifier) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let image = v.got(nl.feed.IMAGE)
+    let mount = "${v.work}/mnt"
+    let app = "$mount/$APP"
+    quarantine(image)?
+    v.check("disk image is whole", runs("hdiutil", ["verify", "-quiet", image.clone()]))
+    v.check("disk image: signature holds", runs("codesign", ["--verify", "--strict", image.clone()]))
+    v.check("disk image: ticket stapled", nl.macos.stapled(image))
+    v.check("disk image: Gatekeeper, quarantined", nl.macos.notarized(["-t", "open", "--context", "context:primary-signature"], image))
+    nl.command.run("hdiutil", ["attach", image, "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint", mount.clone()])?
+    let link = nl.command.ask("readlink", ["$mount/Applications"]).line()
+    v.check("disk image offers Applications", if link == "/Applications" { .None } else { .Some(link) })
+    v.check("disk image's app: signed, hardened", nl.macos.signed(app))
+    v.check("disk image's app: ticket stapled", nl.macos.stapled(app))
+    v.check("disk image's app: Gatekeeper", nl.macos.notarized(["-t", "exec"], app))
+    v.check("disk image's app: says ${v.version}", v.says(app))
+}
+
+/// Dragged to Applications, as a browser's download comes: assessed only. Run,
+/// macOS could ask about it on this screen.
+priv fn Verifier.installed(mut v: Verifier) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let app = "${v.work}/installed/$APP"
+    nl.command.run("ditto", ["${v.work}/mnt/$APP", app.clone()])?
+    quarantine(app)?
+    v.check("installed copy: Gatekeeper, quarantined", nl.macos.notarized(["-t", "exec"], app))
+    v.check("installed copy: syspolicy_check", runs("syspolicy_check", ["distribution", app.clone()]))
+    nl.command.run("xattr", ["-r", "-d", "com.apple.quarantine", app.clone()])?
+    let program = "$app/Contents/MacOS/nanolight"
+    let cpus = nl.command.ask("lipo", ["-archs", program.clone()]).line()
+    v.check("installed copy: arm64, for macOS ${nl.macos.MINIMUM}", if cpus == "arm64" { nl.macos.for_minimum(program) } else { .Some(cpus) })
+    let said = nl.command.ask(program, ["--version"])
+    v.check("installed copy: runs, says ${v.version}", if said.ok && said.line() == "nanolight ${v.version}" { .None } else { .Some(said.all()) })
+    v.check("installed copy: runs hardened, draws", v.draws(program))
+}
+
+/// The panel as a picture, without a window.
+priv fn Verifier.draws(v: Verifier, program: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let picture = "${v.work}/panel.png"
+    let home = "${v.work}/home"
+    let args: Vec<str> = ["HOME=$home", "CFFIXED_USER_HOME=$home", program.clone()]
+    if nl.release.newer(v.version, LAST_NANOUI) {
+        for a in ["--headless-render", picture.clone(), "--frames", "2"] { args.push(a.clone()) }
+    } else {
+        args.push("--nanoui-snapshot=$picture")
+    }
+    let said = nl.command.ask_within("/usr/bin/env", args, DRAW_S)
+    if !said.ok { return .Some("it failed, or still ran after $DRAW_S s: ${said.all()}") }
+    let .Some(bytes) = (try nl.command.read(picture)).ok() else { return .Some("no picture") }
+    let (width, _) = nl.clipboard.png_size(bytes.view_of()) ?? (0, 0)
+    if width > WIDTH_MIN && bytes.len() > PICTURE_MIN { .None } else { .Some("$width wide, ${bytes.len()} bytes") }
+}
+
+priv fn build_of(app: str) -> str needs { std.sys.Process } {
+    for line in nl.command.ask("codesign", ["-dvvv", app.clone()]).all().split("\n") { if line.starts_with("CDHash=") { return line.clone() } }
+    ""
+}
+
+priv fn Verifier.update(mut v: Verifier) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let app = "${v.work}/zip/$APP"
+    nl.command.run("ditto", ["-x", "-k", v.got(nl.release.MAC), "${v.work}/zip"])?
+    v.check("update: signed, hardened", nl.macos.signed(app))
+    v.check("update: ticket stapled", nl.macos.stapled(app))
+    v.check("update: Gatekeeper", nl.macos.notarized(["-t", "exec"], app))
+    v.check("update: says ${v.version}", v.says(app))
+    let (a, b) = (build_of(app), build_of("${v.work}/mnt/$APP"))
+    v.check("update is the disk image's build", if !a.is_empty() && a == b { .None } else { .Some("$a / $b") })
+}

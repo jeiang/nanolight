@@ -1,0 +1,66 @@
+/// The release tools' command line, from the repository's root:
+///
+///   blood run nl.tools.main -- COMMAND
+///
+///   app [VERSION]              out/Nanolight.app, for /Applications (Mac)
+///   package VERSION            this system's files of a release (nl.packaging)
+///   feed VERSION               the update feed and notes for them (nl.feed)
+///   check-config FILE...       reads each config.toml as the app does
+///   verify-release vX.Y.Z      checks a published release (Mac)
+///   verify-update vOLD vNEW    launches one, and updates to it (Mac, CI only)
+///   verify-typing [CYCLES]     the query never goes back (Mac, CI only)
+///   icon                       redraws the icon (Mac)
+namespace nl.tools
+
+const USAGE: str = "usage: blood run nl.tools.main -- app [VERSION] | package VERSION | feed VERSION | check-config FILE... | verify-release TAG | verify-update OLD NEW | verify-typing [CYCLES] | icon"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+        try { command(args)? } catch {
+            nl.command.Failed { why } => {
+                std.sys.Stdio.eprintln(why)
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn command(args: Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let name = if args.is_empty() { "" } else { args[0].clone() }
+    match (name, args.len() - std.num.min(args.len(), 1)) {
+        ("app", 0) => nl.packaging.app(nl.build.VERSION)?
+        ("app", 1) => nl.packaging.app(nl.feed.version_of(args[1]))?
+        ("package", 1) => nl.packaging.package(nl.feed.version_of(args[1]))?
+        ("feed", 1) => nl.feed.write(nl.feed.version_of(args[1]))?
+        ("verify-release", 1) => nl.verify_release.verify(args[1])?
+        ("verify-update", 2) => nl.verify_update.verify(args[1], args[2])?
+        ("verify-typing", n) if n < 2 => {
+            nl.screen_seen.ci_only("verify-typing presses keys")?
+            nl.verify_typing.check(if n == 1 { std.num.parse_u64(args[1]) ?? 0 } else { nl.verify_typing.CYCLES })?
+        }
+        ("icon", 0) => nl.icon.draw()?
+        ("check-config", n) if n > 0 => {
+            let refused: Vec<str> = []
+            for path in args[1..] { if !taken(path)? { refused.push(path.clone()) } }
+            if !refused.is_empty() { fail nl.command.Failed { why: "the app would not take all of ${std.text.join(refused, ", ")}" } }
+        }
+        _ => { fail nl.command.Failed { why: USAGE } }
+    }
+}
+
+/// Whether the app would take all of the config at `path`; says why not. At
+/// run time each is only logged.
+priv fn taken(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { nl.command.Failed } {
+    let parsed = try { nl.config.parse(nl.command.read_text(path)?)? } catch {
+        nl.config.Invalid { line, msg } => {
+            std.sys.Stdio.eprintln("$path:$line: $msg")
+            return false
+        }
+        _ => ?
+    }
+    for what in parsed.ignored { std.sys.Stdio.eprintln("$path: $what") }
+    parsed.ignored.is_empty()
+}

@@ -1,0 +1,65 @@
+/// What a release's page carries beside the builds: the feed the app's updater
+/// reads (nl.release), each file's sum, and the notes.
+namespace nl.feed
+
+/// Where the packages are made, each on its own system, and gathered.
+pub const FOLDER: str = "out/package"
+pub const MANIFEST: str = "manifest.json"
+pub const URL: str = "https://github.com/${nl.release.REPO}/releases/download"
+/// Beside a file, its sum as `shasum -a 256` prints it.
+pub const SUM: str = ".sha256"
+
+/// The Mac's app, to drag to Applications.
+pub const IMAGE: str = "nanolight-macos-arm64.dmg"
+
+/// Every archive an update comes from.
+pub const UPDATES: [str; 4] = [nl.release.MAC, nl.release.WINDOWS, nl.release.LINUX_X86, nl.release.LINUX_ARM]
+
+/// The version a tag names: v0.2.7 is 0.2.7.
+pub fn version_of(tag: str) -> str { if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() } }
+
+/// `feed VERSION`: the sums, the feed and the notes for what is in `FOLDER`.
+pub fn write(version: str) needs { std.sys.Fs, std.sys.Stdio } fails { nl.command.Failed } {
+    let files = [e.name.clone() for e in std.sys.Fs.list(FOLDER) ?? [] if e.name.starts_with("nanolight-") && !e.name.ends_with(SUM)]
+    files.sort()
+    let sums: Vec<(str, str)> = []
+    for name in files {
+        let sum = nl.command.sha256(std.path.join(FOLDER, name))?
+        let line = "$sum  $name"
+        nl.command.say(line)
+        nl.command.write(std.path.join(FOLDER, "$name$SUM"), "$line\n")?
+        for u in UPDATES { if u == name { sums.push((name.clone(), sum.clone())) } }
+    }
+    if sums.is_empty() { fail nl.command.Failed { why: "$FOLDER has no build" } }
+    let text = manifest(version, sums)
+    nl.command.say(text)
+    nl.command.write(std.path.join(FOLDER, MANIFEST), text)?
+    nl.command.write(std.path.join(FOLDER, "notes.md"), notes(version))?
+}
+
+/// The feed that names `version` and each update's sum.
+pub fn manifest(version: str, sums: Vec<(str, str)>) -> str {
+    let files = std.text.join(["\"$name\":{\"sha256\":\"$sum\"}" for (name, sum) in sums], ",")
+    "{\"version\":\"$version\",\"files\":{$files}}\n"
+}
+
+/// The sum a `.sha256` file names: its first field.
+pub fn sum_in(text: str) -> str { text[..text.find(" ") ?? 0].clone() }
+
+priv fn notes(version: str) -> str {
+    "Nanolight $version for macOS ${nl.macos.MINIMUM} and later (Apple silicon: open the disk image and drag Nanolight to Applications), Windows 10 and later (x86_64: unzip and run nanolight.exe) and Linux (x86_64, aarch64; X11 or Wayland, and Vulkan: unpack and run nanolight). The -symbols files hold each build's debug symbols, for reading a crash.\n"
+}
+
+test "the feed names every update given, as the updater reads it" {
+    let sum = "4e9d7a9ad956804564c7c1be7b9df9666388fd55bbc17407e9515b4bf174be03"
+    let text = manifest("0.2.7", [(nl.release.MAC, sum.clone()), (nl.release.LINUX_X86, sum.clone())])
+    for name in [nl.release.MAC, nl.release.LINUX_X86] {
+        assert nl.release.parse_manifest(text, name) is .Some(r) && r.version == "0.2.7" && r.sha256 == sum
+    }
+    assert nl.release.parse_manifest(text, nl.release.WINDOWS) is .None
+}
+
+test "a sum's line and a tag read back" {
+    assert sum_in("12ab  nanolight-macos-arm64.dmg\n") == "12ab" && sum_in("") == ""
+    assert version_of("v0.2.7") == "0.2.7" && version_of("0.2.7") == "0.2.7"
+}

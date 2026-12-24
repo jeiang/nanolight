@@ -1,0 +1,101 @@
+/// `verify-typing [CYCLES]`: the panel's query never goes back to what it showed
+/// before a key (#24, a drawable from a slowed display link covering the newer
+/// one). Types a word, waits as a person pauses, deletes it, and watches the
+/// query's pixels: from the word to the placeholder and no further. The word
+/// coming back counts.
+///
+/// Needs /Applications/Nanolight.app, running with its panel in front. Presses
+/// keys, so CI only. If most cycles see the word's pixels never change, it
+/// fails in any mode: the keys went elsewhere, and "never went back" would mean
+/// nothing. An odd such cycle doesn't: builds with the bug have them (5 of 60 on
+/// v0.2.7, none of 24 on the fix).
+/// TYPING_EXPECT=any only reports (a pull request can't change the published
+/// build it runs on). SHOTS keeps what it saw of a cycle that went back.
+/// `verify-update` runs this check too, between its own.
+namespace nl.verify_typing
+
+pub const CYCLES: u64 = 12
+/// The panel's width; its window may have a margin for a shadow all round.
+const PANEL_W: i64 = 680
+/// The patch watched: inside the word, and clear of the caret at either end.
+const LEFT: i64 = 56
+const TOP: i64 = 14
+const PATCH_W: i64 = 60
+const PATCH_H: i64 = 32
+/// How long the deletion is watched.
+const WATCH_MS: u64 = 2000
+
+/// What a cycle showed: the pixels in order, a run of the same ones once.
+priv struct Seen { folder: str, frames: u64, states: Vec<str> }
+
+/// Runs the check, saying what it sees; fails when it does.
+pub fn check(cycles: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    if cycles == 0 || cycles > 1000 { fail nl.command.Failed { why: "verify-typing takes 1 to 1000 cycles" } }
+    let judged = std.sys.Env.var("TYPING_EXPECT") != .Some("any")
+    let work = nl.command.temporary("nanolight-typing")?
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let panels = nl.screen_seen.panels()
+    if panels.is_empty() { fail nl.command.Failed { why: "FAIL  no panel on screen" } }
+    let margin = (panels[0].w - PANEL_W) / 2
+    let patch = "${panels[0].x + margin + LEFT},${panels[0].y + margin + TOP},$PATCH_W,$PATCH_H"
+    nl.command.say("      watching $patch")
+    // A word and its delete that don't count: the first key after a launch can
+    // hold the main thread for over a second (1.2 s in 2 of 71 first launches on
+    // CI's macOS 26), so the word is late rather than back.
+    let _ = watch(work, patch, 0)?
+    let (frames, back, blind) = (0u64, 0u64, 0u64)
+    for i in 1..=cycles {
+        let seen = watch(work, patch, i)?
+        frames += seen.frames
+        let different = distinct(seen.states)
+        if different < 2 { blind += 1 }
+        if seen.states.len() > different {
+            back += 1
+            nl.command.say("      cycle $i went back: ${std.text.join(seen.states, " ")}")
+            nl.command.run("ditto", [seen.folder.clone(), "${nl.screen_seen.shots()?}/rollback-${nl.screen_seen.system()}-$i"])?
+        }
+        std.sys.Fs.remove_tree(seen.folder) ?? ()
+    }
+    nl.command.say("      $frames captures, about ${frames / cycles} a cycle; $back of $cycles went back; $blind saw no change")
+    if blind * 2 >= cycles {
+        fail nl.command.Failed { why: "FAIL  the word's pixels never changed in $blind of $cycles cycles: this check saw nothing" }
+    }
+    if judged && back > 0 { fail nl.command.Failed { why: "FAIL  the query went back to what it showed before a key" } }
+    nl.command.say(if judged { "ok    typing never went back" } else { "ok    typing checked, not judged: $back of $cycles went back" })
+}
+
+priv fn watch(work: str, patch: str, number: u64) -> Seen needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    nl.screen_seen.press("keystroke \"calendar\"")?
+    // A pause, at a different point of the caret's half-second blink each time.
+    nl.command.sleep_ms(1000 + number % 5 * 100)
+    let folder = "$work/c$number"
+    nl.command.make_folder(folder)?
+    let states: Vec<str> = [picture(folder, patch, 0)?]
+    nl.screen_seen.press("key code 51 using option down")?
+    let clock = std.time.Timer.start()
+    let frames: u64 = 0
+    while clock.elapsed_ms() < WATCH_MS {
+        frames += 1
+        let state = picture(folder, patch, frames)?
+        if states[states.len() - 1] != state { states.push(state) }
+    }
+    Seen { folder, frames, states }
+}
+
+/// The patch as it is now, by the first digits of its picture's sum.
+priv fn picture(folder: str, patch: str, number: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { nl.command.Failed } {
+    let path = "$folder/$number.png"
+    nl.command.run("screencapture", ["-x", "-R", patch.clone(), path.clone()])?
+    nl.command.sha256(path)?[..8].clone()
+}
+
+/// How many different ones there are.
+priv fn distinct(states: Vec<str>) -> u64 {
+    let once: Vec<str> = []
+    for s in states { if !once.contains(s) { once.push(s.clone()) } }
+    once.len()
+}
+
+test "pixels seen again after others are a query gone back" {
+    assert distinct(["a", "b"]) == 2 && distinct(["a", "b", "a"]) == 2 && distinct(["a"]) == 1
+}

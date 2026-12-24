@@ -1,0 +1,51 @@
+/// Nanolight's windows on this Mac's screen, as a person sees them, its keys
+/// pressed through System Events, and pictures of the screen.
+namespace nl.screen_seen
+
+/// Taller than this is a panel: the menu bar icon has a window too.
+const PANEL_MIN: i64 = 60
+
+/// The folder pictures are kept in, made if it isn't there.
+pub fn shots() -> str needs { std.sys.Env, std.sys.Fs } fails { nl.command.Failed } {
+    let folder = std.sys.Env.var_non_empty("SHOTS") ?? "/tmp/nanolight-shots"
+    nl.command.make_folder(folder)?
+    folder
+}
+
+/// This Mac's version, which pictures are named by.
+pub fn system() -> str needs { std.sys.Process } { nl.command.ask("sw_vers", ["-productVersion"]).line() }
+
+/// A check that presses keys or replaces the installed app runs on CI alone.
+pub fn ci_only(what: str) needs { std.sys.Env } fails { nl.command.Failed } {
+    if std.sys.Env.var("CI") != .Some("true") { fail nl.command.Failed { why: "$what: CI runners only" } }
+}
+
+@derive(Copy, Eq)
+pub struct Window { x: i64, y: i64, w: i64, h: i64 }
+
+/// Runs a line of AppleScript: what it printed.
+pub fn script(line: str) -> str needs { std.sys.Process } fails { nl.command.Failed } {
+    let said = nl.command.ask("osascript", ["-e", line.clone()])
+    if !said.ok { fail nl.command.Failed { why: "osascript -e '$line': ${said.all()}" } }
+    said.line()
+}
+
+/// Presses keys: `what` is what System Events is told to do.
+pub fn press(what: str) needs { std.sys.Process } fails { nl.command.Failed } {
+    let _ = script("tell application \"System Events\" to $what")?
+}
+
+/// The panels on screen, front to back, in points.
+pub fn panels() -> Vec<Window> needs { std.sys.Process } {
+    let source = r#"ObjC.import("CoreGraphics");
+        ObjC.deepUnwrap(ObjC.castRefToObject($$.CGWindowListCopyWindowInfo($$.kCGWindowListOptionOnScreenOnly, 0)))
+            .filter(w => /^nanolight$$/i.test(w.kCGWindowOwnerName)).map(w => w.kCGWindowBounds)
+            .map(b => [b.X, b.Y, b.Width, b.Height].map(Math.trunc).join(" ")).join("\n")"#
+    let said = nl.command.ask("osascript", ["-l", "JavaScript", "-e", source])
+    let out: Vec<Window> = []
+    for line in said.line().split("\n") {
+        let n = [std.num.parse_i64(x) ?? 0 for x in line.split(" ")]
+        if n.len() == 4 && n[3] > PANEL_MIN { out.push(Window { x: n[0], y: n[1], w: n[2], h: n[3] }) }
+    }
+    out
+}

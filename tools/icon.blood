@@ -1,0 +1,117 @@
+/// `icon`: Nanolight's icon, after the Bauhaus: a magnifier made of a circle, a
+/// ring and a bar, in the primaries on cream, on Apple's macOS icon grid (an
+/// 824-pixel tile in 1024) with a soft shadow under the tile.
+///
+/// Every shape is a signed distance, so its edge is anti-aliased exactly. This
+/// draws src/icon.png, then the Mac's own sips and iconutil make
+/// src/icon-256.png and macos/AppIcon.icns from it. An unchanged icon changes no
+/// file.
+namespace nl.icon
+
+const SIZE: u64 = 1024
+const LARGE: str = "src/icon.png"
+const SMALL: str = "src/icon-256.png"
+const BUNDLED: str = "macos/AppIcon.icns"
+
+const CREAM: [f64; 3] = [240.0, 235.0, 224.0]
+const YELLOW: [f64; 3] = [242.0, 183.0, 5.0]
+const BLACK: [f64; 3] = [27.0, 27.0, 27.0]
+const RED: [f64; 3] = [215.0, 55.0, 42.0]
+const SHADOW: [f64; 3] = [0.0, 0.0, 0.0]
+
+const TILE_CENTER: f64 = 512.0
+const TILE_HALF: f64 = 412.0
+const TILE_RADIUS: f64 = 185.0
+const LENS: f64 = 452.0
+const DISC_RADIUS: f64 = 132.0
+const RING_RADIUS: f64 = 210.0
+const RING_W: f64 = 64.0
+/// The handle: along 45 degrees from the lens's center, from 252 to 448 out.
+const BAR_MIDDLE: f64 = 350.0
+const BAR_HALF_LENGTH: f64 = 98.0
+const BAR_HALF_W: f64 = 42.0
+const SHADOW_Y: f64 = 10.0
+const SHADOW_SIGMA: f64 = 14.0
+const SHADOW_ALPHA: f64 = 0.30
+
+pub fn draw() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nl.command.Failed } {
+    let icon = image.Image { w: SIZE.to_u32(), h: SIZE.to_u32(), pixels: pixels() }
+    if kept(LARGE) is .Some(old) && old.w == icon.w && old.pixels == icon.pixels { return nl.command.say("$LARGE: its pixels are these already; all kept") }
+    let png = (try image.png_encode(icon)).ok() ?? fail nl.command.Failed { why: "the icon could not be written as PNG" }
+    std.sys.Fs.write(LARGE, png) ?? fail nl.command.Failed { why: "$LARGE could not be written" }
+    sized(256, SMALL)?
+    let work = nl.command.temporary("nanolight-icon")?
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let set = "$work/AppIcon.iconset"
+    nl.command.make_folder(set)?
+    for side in [16u64, 32, 128, 256, 512] {
+        sized(side, "$set/icon_${side}x${side}.png")?
+        sized(side * 2, "$set/icon_${side}x${side}@2x.png")?
+    }
+    nl.command.run("iconutil", ["-c", "icns", "-o", BUNDLED, set])?
+    nl.command.say("$LARGE, $SMALL and $BUNDLED drawn again")
+}
+
+priv fn kept(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = (try nl.command.read(path)).ok()?
+    (try image.decode(bytes.view_of(), image.Caps.default())).ok()
+}
+
+/// The large icon made `side` pixels square.
+priv fn sized(side: u64, to: str) needs { std.sys.Process } fails { nl.command.Failed } {
+    let said = nl.command.ask("sips", ["-z", "$side", "$side", LARGE, "--out", to.clone()])
+    if !said.ok { fail nl.command.Failed { why: said.all() } }
+}
+
+/// The icon, row by row, each pixel sampled at its center.
+priv fn pixels() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SIZE * SIZE * 4)
+    for row in 0..SIZE {
+        for column in 0..SIZE {
+            let p = pixel(column.to_f64() + 0.5, row.to_f64() + 0.5)
+            // Straight alpha, as PNG keeps it.
+            for i in 0..3u64 { out.push(if p[3] > 0.0 { std.f64.round_ties_even(p[i] / p[3]).to_u8() } else { 0 }) }
+            out.push(std.f64.round_ties_even(p[3] * 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// Red, green, blue and alpha, the colors multiplied by it.
+priv fn pixel(x: f64, y: f64) -> [f64; 4] {
+    let root2 = std.f64.sqrt(2.0)
+    let p: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let shadow = tile(x, y - SHADOW_Y)
+    if shadow < 4.0 * SHADOW_SIGMA { p = over(p, SHADOW, SHADOW_ALPHA * 0.5 * std.f64.erfc(shadow / (SHADOW_SIGMA * root2))) }
+    let edge = tile(x, y)
+    if edge > 1.0 { return p }
+    p = over(p, CREAM, cover(edge))
+    let (dx, dy) = (x - LENS, y - LENS)
+    if std.f64.abs(dx) > 400.0 || std.f64.abs(dy) > 400.0 { return p }
+    let distance = std.f64.hypot(dx, dy)
+    p = over(p, YELLOW, cover(distance - DISC_RADIUS))
+    p = over(p, BLACK, cover(std.f64.abs(distance - RING_RADIUS) - RING_W / 2.0))
+    over(p, RED, cover(rect((dx + dy) / root2 - BAR_MIDDLE, (dy - dx) / root2, BAR_HALF_LENGTH, BAR_HALF_W)))
+}
+
+/// The signed distance to the tile, a rounded square.
+priv fn tile(x: f64, y: f64) -> f64 {
+    let half = TILE_HALF - TILE_RADIUS
+    rect(x - TILE_CENTER, y - TILE_CENTER, half, half) - TILE_RADIUS
+}
+
+/// The signed distance from its center's (x, y) to a box.
+priv fn rect(x: f64, y: f64, half_w: f64, half_h: f64) -> f64 {
+    let (qx, qy) = (std.f64.abs(x) - half_w, std.f64.abs(y) - half_h)
+    std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qy, 0.0)) + std.f64.min(std.f64.max(qx, qy), 0.0)
+}
+
+/// A shape's share of a pixel, from the distance at its center.
+priv fn cover(distance: f64) -> f64 { std.f64.min(1.0, std.f64.max(0.0, 0.5 - distance)) }
+
+/// Lays `color` at `alpha` over `p`.
+priv fn over(p: [f64; 4], color: [f64; 3], alpha: f64) -> [f64; 4] {
+    if alpha <= 0.0 { return p }
+    let keep = 1.0 - alpha
+    [color[0] * alpha + p[0] * keep, color[1] * alpha + p[1] * keep, color[2] * alpha + p[2] * keep, alpha + p[3] * keep]
+}

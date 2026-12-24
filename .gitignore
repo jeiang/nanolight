@@ -1,6 +1,7 @@
 .zig-cache/
 zig-out/
 zig-pkg/
+out/
 .blood/
 .DS_Store
 result
