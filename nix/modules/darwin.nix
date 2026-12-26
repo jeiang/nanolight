@@ -1,6 +1,7 @@
 self: {
   config,
   lib,
+  pkgs,
   ...
 }: let
   cfg = config.programs.nanolight;
@@ -26,9 +27,10 @@ in {
       description = ''
         A signing identity in the primary user's login keychain. When set, the app is
         copied to /Applications/Nanolight.app and signed there with it, and the launch
-        agent runs that copy. The Accessibility grant then survives rebuilds, because
-        macOS ties it to the signature. When null, the app from the Nix store runs with
-        its ad-hoc signature, and the grant is lost on each rebuild.
+        agent and the nanolight command run that copy. The Accessibility grant then
+        survives rebuilds, because macOS ties it to the signature. When null, the app
+        from the Nix store runs with its ad-hoc signature, and the grant is lost on each
+        rebuild.
       '';
     };
     disableSpotlightShortcut = lib.mkOption {
@@ -46,7 +48,14 @@ in {
       }
     ];
 
-    environment.systemPackages = [cfg.package];
+    # The package's app would be a second Nanolight, without the Accessibility grant, in /Applications/Nix Apps.
+    environment.systemPackages = [
+      (
+        if signed
+        then pkgs.linkFarm "nanolight" {"bin/nanolight" = exe;}
+        else cfg.package
+      )
+    ];
     environment.etc."nanolight/config.toml".source = cfg.configFile;
 
     launchd.user.agents.nanolight.serviceConfig = import ./launch-agent.nix {inherit exe configPath;};
